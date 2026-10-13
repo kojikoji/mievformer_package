@@ -1,63 +1,129 @@
-# Overview of Mievformer
+# Probabilistic Coupling of Cell States and Microenvironments
 
-## Abstract
+## Defining a microenvironment through continuous cell states
 
-Spatial omics has now reached single-cell resolution, enabling the joint analysis of tissue microenvironments and cellular-state heterogeneity. This capability opens the door to systematic comparisons of how cells differ across local contexts within a tissue. However, key challenges remain: how to computationally define a microenvironmental state at single-cell resolution, and which representations are most informative for biological discovery.
+A cell has a molecular profile and a physical boundary. A microenvironment is
+observed through the cells that occur together and their spatial arrangement.
+Mievformer therefore defines a microenvironment through its **probabilistic
+relationship with continuous cell states**: which molecular states are enriched
+in a particular local tissue context, relative to their frequency across the
+tissue?
 
-Here, we present **Mievformer**, a Transformer-based masked self-supervised framework that learns microenvironmental embeddings parameterizing the conditional distribution of cellular states at a masked central position. Across diverse simulation settings, Mievformer outperforms existing methods in accuracy. On multiple real datasets, using an unsupervised (ground-truth-free) evaluation metric that showed the strongest correlation with ground-truth metrics in simulations, Mievformer consistently exceeds competing approaches.
+Let $z$ denote a continuous molecular-state representation and $e$ an embedding
+of the surrounding local tissue context. Mievformer learns an approximate
+conditional density ratio:
 
-By explicitly modelling the joint structure of microenvironmental and cellular states, Mievformer enables analyses beyond conventional clustering, including:
-1. Discovery of cellular subpopulations based on their distribution across microenvironments.
-2. Identification of gene-expression signatures associated with colocalization with specific cell populations.
+$$
+g_\theta(e, z) \approx \frac{p(z \mid e)}{p(z)}.
+$$
 
-Together, these results establish Mievformer as a quantitatively superior and biologically informative framework for learning microenvironment representations and dissecting the coupling between cellular heterogeneity and tissue microenvironments.
+This ratio describes how strongly state $z$ is enriched in context $e$ compared
+with the tissue-wide cell-state distribution. It retains molecular variation
+within cell types, so discrete cell-type annotations are not required for
+learning the relationship or identifying niches.
 
-## Methodology
+The same relationship supports analysis in both directions: from a tissue
+context to the populations expected there, and from a cell state to its niche
+preferences.
 
-### Input Data Preparation and Model Optimization
+## Learning the context-state relationship
 
-Mievformer takes as input spatial transcriptome data comprising gene expression vectors $y_i$ and spatial coordinates $x_i$ for each cell $i$, and computes microenvironmental embeddings $e_i$ representing the local microenvironmental state. For computational efficiency and optimization stability, rather than operating directly on gene expression, Mievformer uses low-dimensional representations $z_i$ obtained via principal component analysis (PCA).
+Mievformer takes gene-expression-derived cell-state representations, typically
+PCA coordinates in `adata.obsm['X_pca']`, and spatial coordinates in
+`adata.obsm['spatial']`. For each central cell, it constructs a spatial
+neighborhood and masks the central cell's molecular state. A Transformer
+encodes the neighboring molecular states and their positions relative to the
+center, producing the context embedding $e$.
 
-The core optimization process is performed by {func}`mievformer.optimize_nicheformer`. This function handles:
-*   Preprocessing of spatial coordinates.
-*   Construction of the dataset with masked central cells.
-*   Training of the Transformer-based model using masked self-supervised learning.
-*   Computation of raw microenvironmental embeddings.
-*   Reference-probability correspondence analysis (CA), niche clustering, and UMAP.
+A learned score function evaluates the compatibility of this context with
+candidate central-cell states. An InfoNCE objective favors the observed
+context-state pair over other candidate states in the mini-batch. With candidates
+sampled from the marginal cell-state distribution, exponentiating and
+normalizing the scores with respect to that distribution yields the
+density-ratio estimate $g_\theta(e, z)$.
 
-For each cell $i$, the embedding $e_i$ is computed from the cell states $\{z_j \mid j \in N(i)\}$ within its spatial neighborhood $N(i)$. The neighborhood is determined using k-nearest neighbors (default 100). Spatial coordinates are encoded as relative positions and transformed into positional encodings via sinusoidal encoding.
+{func}`mievformer.optimize_nicheformer` performs training and computes the
+score-function weights, a niche representation, a neighbor graph, UMAP, and
+Leiden niche labels in one call. Evaluating the learned relationship on a shared
+reference set of continuous cell states produces a frequency profile for each
+context. These profiles provide the basis for comparing contexts and identifying
+niches.
 
-### Algorithm
+## Biological analyses from the same probabilistic coupling
 
-Mievformer employs a masked self-supervised learning framework to compute the probability of observing a central cell state given its surrounding cellular context, and maximizes this probability during training. The architecture comprises two main components: **NicheEncoder** and **Distributor**.
+### Cell state to niche: preferences within a cell population
 
-*   **NicheEncoder**: Constructs the input sequence by placing a learnable mask token at the central cell position. It processes this sequence through multiple Transformer encoder layers. The final hidden state of the mask token is mapped to the microenvironmental embedding $e_i$.
-*   **Distributor**: Computes the probability that each cell embedding $z_j$ in the mini-batch could be observed at the central position given microenvironment $e_i$.
+Bayesian inversion relates a cell's molecular state to the microenvironments in
+which that state is expected:
 
-The training objective maximizes the likelihood that the observed central cell state $z_i$ is generated from its inferred microenvironment $e_i$. This formulation corresponds to the InfoNCE loss, maximizing mutual information between paired observations.
+$$
+p_\theta(e \mid z) =
+\frac{g_\theta(e, z)\,p(e)}
+{\int g_\theta(e', z)\,p(e')\,de'}.
+$$
 
-After training, Mievformer evaluates the score function against a shared panel
-of reference niches and performs correspondence analysis on the resulting
-reference-probability table. This CA representation is the standard input for
-the neighbor graph, UMAP, and Leiden niche clustering. The raw neural-network
-embedding is retained separately for reproducibility. The score-function terms
-($w_e$, $w_z$, $b_z$) are also added automatically; {func}`mievformer.calculate_wb_ez`
-can reload them from an existing model when needed.
+Integrating this conditional distribution over niche cluster $c$ gives its
+cell-state-conditioned membership probability:
 
-### Multiple Spatial Slices
+$$
+q_c(z) = \int_{e \in c} p_\theta(e \mid z)\,de.
+$$
 
-When ``batch_key`` identifies multiple samples, Mievformer constructs spatial
-neighbors independently within each slice and enables sample-conditioned
-training. Reference cells are balanced across samples, the distributor is
-evaluated counterfactually for each sample condition, and every sample block
-receives equal probability mass before CA. The exact sample order and one-hot
-mapping are persisted in the AnnData result. Missing conditioning inputs raise
-an error rather than triggering an ordinary-CA fallback.
+This describes a cell state's preference across niches, including whether that
+preference is concentrated in one niche or spread across several. It complements
+the discrete niche label assigned from the cell's observed neighborhood. Within
+one cell population, membership profiles can reveal heterogeneity associated
+with different local contexts.
 
-### Downstream Analyses
+The package exposes this direction through
+{func}`mievformer.calculate_niche_density_ratio` and
+{func}`mievformer.calculate_niche_cluster_membership`.
+{func}`mievformer.analyze_niche_membership` groups cells by those profiles and
+visualizes the result. The current membership API returns relative soft
+membership profiles; see the {ref}`API reference <niche-membership>`
+for how its reference sampling and aggregation relate to the probability above.
 
-Mievformer enables several downstream analyses:
+### Tissue context to population: conditional population probabilities
 
-1.  **Cell Subpopulation Identification**: For each cell $i$ and each reference niche $j$, the learned score function yields the density ratio $p(e_j \mid z_i) / p(e_j)$, computed as the softmax over $\log p(e_j \mid z_i) - \log p(e_j)$ on a stratified panel of reference niches. Averaging the resulting per-cell ratios within each niche cluster produces a single-cell-resolution **niche-cluster membership** profile — how likely each cell is to belong to each niche cluster. The two steps are provided by {func}`mievformer.calculate_niche_density_ratio` and {func}`mievformer.calculate_niche_cluster_membership`.
-2.  **Cell Clustering by Niche Membership**: Cells are grouped using Ward hierarchical clustering on the membership profile above, and the membership matrix is visualized as a clustermap. Both steps are wrapped by {func}`mievformer.analyze_niche_membership`.
-3.  **Colocalization Analysis**: By integrating $P(z|e)$ over all cell states belonging to a specific cell population, we obtain the density (existence probability) of that population in microenvironment $e$. This is computed by {func}`mievformer.estimate_population_density`. Correlating this density estimate with gene expression reveals expression signatures associated with colocalization, which can be analyzed using {func}`mievformer.analyze_density_correlation`.
+The density ratio defines a conditional cell-state distribution,
+$p_\theta(z \mid e) = p(z)g_\theta(e, z)$. Integrating over the molecular states
+belonging to a target population $C$ gives:
+
+$$
+\rho_C(e) = \int_{z \in C} p_\theta(z \mid e)\,dz.
+$$
+
+This is the probability that a central cell belongs to population $C$, given its
+surrounding tissue context. Evaluating it at each cell location creates a
+continuous map of contexts enriched for that population.
+{func}`mievformer.estimate_population_density` estimates this quantity from
+sampled cell states and stores it in `adata.obs['<group>_density']`. Despite the
+historical API name, the quantity is a conditional population probability, not
+a count per unit area.
+
+### Linking molecular variation to local tissue organization
+
+The two directions address complementary biological questions:
+
+- **Niche-associated cell states**: Which cells within a population prefer a
+  given niche, and which expression programs vary with that preference?
+- **Colocalization-associated expression**: Which genes vary within a cell
+  population as its local contexts become more enriched for another population?
+
+For the second question, first estimate the target population probability across
+the full tissue, then use {func}`mievformer.analyze_density_correlation` on the
+cell population whose expression you want to study. This connects expression
+variation to the learned context-state relationship. These associations describe
+colocalization; they do not by themselves establish a causal interaction.
+
+## Multiple spatial slices
+
+When `batch_key` identifies multiple samples, Mievformer constructs spatial
+neighborhoods independently within each slice and conditions the cell-state
+model on sample identity. The learned relationship measures enrichment relative
+to each sample's own cell-state distribution. Balanced reference profiles then
+provide a shared representation for comparing niches across slices.
+
+The [multi-batch tutorial](tutorials/multi_batch.md) demonstrates the workflow.
+Sample conditioning and reference metadata are retained in the result to make
+the analysis reproducible.

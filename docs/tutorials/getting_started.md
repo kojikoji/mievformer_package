@@ -1,15 +1,18 @@
 # Getting Started: Single-Slice Analysis
 
-This tutorial is fully self-contained. It creates a deterministic synthetic
-spatial transcriptomics dataset, trains Mievformer, and uses
-reference-probability correspondence analysis (CA) for niche clustering and
-UMAP. The complete executable version is provided as run_tutorial.py.
+This tutorial learns the probabilistic relationship between continuous cell
+states and local tissue contexts in a deterministic synthetic dataset. It then
+uses that relationship to identify niches, compare cell-state-dependent niche
+preferences, and estimate the probability of a target population in each context.
+The self-contained script `run_tutorial.py` demonstrates the same core workflow.
 
 ## 1. Create spatial data
 
-Mievformer requires a cell representation in adata.obsm['X_pca'] and spatial
-coordinates in adata.obsm['spatial']. The tutorial generator creates 120 cells
-with three spatially organized cell types:
+Mievformer requires a continuous cell-state representation in
+`adata.obsm['X_pca']` and spatial coordinates in `adata.obsm['spatial']`.
+The tutorial generator creates 120 cells with three spatially organized cell
+types. The labels are used for interpretation and population selection after
+training; the model learns from the continuous molecular states.
 
 ~~~python
 import numpy as np
@@ -46,12 +49,14 @@ adata.obsm['X_pca'] = (u[:, :10] * s[:10]).astype(np.float32)
 ~~~
 
 For real data, replace this block with your AnnData object while keeping the
-same two obsm keys.
+same two `obsm` keys.
 
-## 2. Train and calculate the standard CA view
+## 2. Learn microenvironments and identify niches
 
-optimize_nicheformer now performs model training, score-weight calculation,
-CA, neighbors, UMAP, and Leiden clustering in one call:
+`optimize_nicheformer` masks each central cell's molecular state and learns its
+relationship to the surrounding cells and their relative positions. It returns
+a niche representation, UMAP coordinates, niche labels, and the score-function
+weights needed for downstream analysis:
 
 ~~~python
 import torch
@@ -72,47 +77,97 @@ adata = mf.optimize_nicheformer(
 )
 ~~~
 
-The standard representation contract is:
+The main outputs for exploring tissue organization are:
 
 | AnnData key | Meaning |
 | --- | --- |
-| obsm['mievformer_raw_e'] | Raw neural-network embedding |
-| obsm['reference_probability_ca'] | Reference-probability CA scores |
-| obsm['e'] | Alias of the standard CA scores |
-| obsm['X_umap'] | UMAP calculated from CA |
-| obs['leiden_e'] | Leiden clusters calculated from CA |
-| uns['mievformer_default_representation'] | Strategy and provenance |
+| `obsm['e']` | Niche representation derived from reference cell-state profiles |
+| `obsm['X_umap']` | UMAP of the niche representation |
+| `obs['leiden_e']` | Inferred niche labels |
 
-Use representation_mode='raw' only for a controlled legacy comparison.
+~~~python
+sc.pl.umap(adata, color=['leiden_e', 'cell_type'])
+~~~
 
-## 3. Downstream density-ratio analysis
+The [API reference](../api.rst) describes the remaining stored outputs and
+representation parameters.
 
-The score weights are already available after optimization. The existing
-density-ratio and niche-membership APIs therefore work directly:
+## 3. Compare cell-state-dependent niche preferences
+
+The learned density ratio also relates each cell's molecular state to candidate
+microenvironments. These soft membership profiles describe which niches are
+preferred by that state, complementing the niche label of its observed location.
+The score-function weights are already available after training:
 
 ~~~python
 adata = mf.calculate_niche_density_ratio(
     adata, ref_num=30, stratify_key='leiden_e'
 )
 adata = mf.calculate_niche_cluster_membership(adata)
+~~~
 
+The relative membership profiles are stored in `adata.obsm['dist_e_agg']`.
+They can reveal variation within a population, such as cells with a strong
+preference for one niche and cells with broader preferences. For example,
+group the TypeB cells by their profiles:
+
+~~~python
+type_b = adata[adata.obs['cell_type'] == 'TypeB'].copy()
+type_b = mf.analyze_niche_membership(
+    type_b,
+    n_clusters=3,
+    file_path='niche_composition_clustermap.png',
+)
+~~~
+
+The current API averages reference scores within each niche cluster, so these
+profiles are relative values rather than rows of normalized cluster probabilities.
+See the {ref}`membership API <niche-membership>` for the
+sampling and aggregation details.
+
+## 4. Map conditional population probabilities
+
+In the other direction, the same learned relationship estimates the probability
+of a target population given a local tissue context. Here, TypeA is the target:
+
+~~~python
 adata = mf.estimate_population_density(
     adata,
     group='TypeA',
     cluster_key='cell_type',
     max_cell_num=30,
 )
+sc.pl.embedding(adata, basis='spatial', color='TypeA_density')
+~~~
+
+`adata.obs['TypeA_density']` contains the estimated conditional probability at
+each cell location. The historical `density` name refers to a population
+probability, not a count per unit area. Estimate it on the full tissue before
+selecting a query cell population, so the reference distribution includes all
+cell states.
+
+## 5. Find expression signatures associated with colocalization
+
+To ask which genes vary within TypeB cells as their surroundings become more
+enriched for TypeA, correlate their expression with the TypeA probability:
+
+~~~python
+query = adata[adata.obs['cell_type'] == 'TypeB'].copy()
+sc.pp.normalize_total(query, target_sum=1e4)
+sc.pp.log1p(query)
 corrs = mf.analyze_density_correlation(
-    adata,
+    query,
     density_col='TypeA_density',
     file_path='density_correlation.png',
 )
-adata = mf.analyze_niche_membership(
-    adata,
-    n_clusters=3,
-    file_path='niche_composition_clustermap.png',
-)
+print(corrs.nlargest(5))
 ~~~
+
+Normalization and log transformation are applied here because the synthetic
+dataset contains counts. For real data, use the expression values appropriate
+for your analysis without repeating preprocessing already performed. The
+correlations describe expression associated with TypeA-enriched contexts within
+TypeB, rather than expression differences between cell types.
 
 For multiple spatial samples, continue with the
 [multi-batch tutorial](multi_batch.md).

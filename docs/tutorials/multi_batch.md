@@ -1,10 +1,13 @@
 # Multi-Batch Analysis
 
-Mievformer supports joint analysis of multiple spatial slices as a standard
-workflow. Training is sample-conditioned, spatial neighbors are calculated
-within each slice, and the final representation uses sample-conditional
-reference-probability CA. The executable example is
-run_multibatch_tutorial.py and does not download external data.
+Mievformer learns the relationship between continuous cell states and local
+tissue contexts across multiple spatial slices. Sample-conditioned modeling
+measures cell-state enrichment relative to each slice's background distribution,
+while spatial neighborhoods remain within their source slice. The resulting
+shared representation supports niche identification across samples.
+
+The executable example is `run_multibatch_tutorial.py` and does not download
+external data.
 
 ## Prepare the AnnData object
 
@@ -46,9 +49,12 @@ adata.obsm['X_pca'] = (u[:, :10] * s[:10])[order].astype(np.float32)
 ~~~
 
 Coordinates from different slices may use the same numeric range. Mievformer
-never interprets them as adjacent when batch_key is supplied.
+never interprets them as adjacent when `batch_key` is supplied.
 
-## Run sample-conditional Mievformer CA
+## Learn microenvironments across slices
+
+Supply the sample column during training. The default `batch_correct='auto'`
+enables sample conditioning when that column contains multiple samples:
 
 ~~~python
 import torch
@@ -72,35 +78,41 @@ adata = mf.optimize_nicheformer(
 )
 
 assert adata.obs_names.equals(original_order)
-print(adata.uns['mievformer_default_representation']['strategy'])
-# sample_conditional_reference_probability_ca
 ~~~
 
-With production-sized data, omit ca_reference_num and ca_n_components to use
-adaptive reference sampling and automatic CA dimension selection.
+With production-sized data, omit `ca_reference_num` and `ca_n_components` to use
+adaptive reference sampling and automatic dimension selection for the niche
+representation. Increase `max_epochs` and choose `neighbor_num` for the spatial
+scale of interest.
 
-## Multi-batch output contract
+## Explore shared niches and sample differences
 
-In addition to the standard CA keys from the single-slice workflow, the result
-contains:
+Each local context is evaluated against reference cell states balanced across
+samples. Profiles are normalized within each sample and each sample contributes
+equal total weight to the shared representation. The result includes
+`obsm['e']`, `obsm['X_umap']`, and `obs['leiden_e']`, as in the single-slice
+workflow.
+
+Compare sample labels and inferred niches:
+
+~~~python
+sc.pl.umap(adata, color=['sample', 'leiden_e'])
+~~~
+
+With real data, add available cell-type or tissue-region annotations to the
+plot to assess biological structure. The synthetic example above contains only
+sample labels.
+
+## Retain sample information for reproducibility
+
+The result also contains the sample information used by the model:
 
 | AnnData key | Meaning |
 | --- | --- |
-| obsm['batch_one_hot'] | Persisted sample conditioning used by the model |
-| uns['mievformer_batch_contract'] | Sample key, first-observed order, and counts |
-| uns['reference_probability_ca'] | Balanced references, CA basis, and probability audits |
+| `obsm['batch_one_hot']` | Persisted sample conditioning used by the model |
+| `uns['mievformer_batch_contract']` | Sample key, first-observed order, and counts |
 
-Every sample receives a balanced reference quota and equal total probability
-mass in sample-conditional CA. If the exact batch-corrected model, one-hot
-mapping, or sample contract is unavailable, the API raises an error instead of
-silently falling back to ordinary CA.
-
-To visualize mixing and retained biology:
-
-~~~python
-sc.pl.umap(adata, color=['sample', 'cell_type', 'leiden_e'])
-~~~
-
-Setting representation_mode='raw' and batch_correct=False is available only
-for explicit legacy or method-comparison runs; it is not the standard
-multi-batch analysis.
+Keep this metadata with the fitted model when reusing results. If the required
+model or sample-conditioning metadata is unavailable, the standard workflow
+raises an error. The [API reference](../api.rst) documents the stored
+representation and its processing options.
