@@ -257,32 +257,62 @@ def calculate_niche_cluster_membership(adata, cluster_key='leiden_e'):
     wl.calculate_niche_cluster_membership(adata, group_key=cluster_key)
     return adata
 
-def estimate_population_density(adata, group, cluster_key, max_cell_num=1000):
+def estimate_population_probability(adata, cluster_key, method="exact", max_cell_num=1000, random_state=None,
+                                    chunk_size=4096, key_added="population_probability", write_obs=True):
     """
-    Estimate the density (existence probability) of a specific cell population in each microenvironment.
+    Estimate the conditional population probability of every population of ``cluster_key`` in every local context.
 
-    By integrating :math:`P(z|e)` over all cell states belonging to a specific cell population, 
-    this function obtains the density of that population in microenvironment :math:`e`.
+    By integrating :math:`p(z|e)` over the cell states of each population with the empirical cell-state
+    distribution as reference, this returns, for every cell's context, a probability vector over all
+    populations (rows sum to one). ``method="exact"`` (default) uses all cells as reference;
+    ``"stratified"`` uses per-population samples of ``min(|C|, max_cell_num)`` cells and is normalised over
+    populations; ``"independent"`` is the legacy, unbounded estimator (see
+    :func:`estimate_population_density`). Results: ``obsm[key_added]`` (DataFrame), ``uns[key_added]``
+    (settings) and, if ``write_obs``, ``obs['<population>_density']``.
+    See :func:`mievformer.workflow.estimate_population_probability` for details and properties.
+    """
+    wl.estimate_population_probability(adata, cluster_key, method=method, max_cell_num=max_cell_num,
+                                       random_state=random_state, chunk_size=chunk_size, key_added=key_added,
+                                       write_obs=write_obs)
+    return adata
+
+def estimate_population_density(adata, group, cluster_key, max_cell_num=1000, method="independent", clip=True,
+                                random_state=None):
+    """
+    Estimate the conditional population probability of one cell population in each microenvironment.
+
+    By integrating :math:`P(z|e)` over all cell states belonging to a specific cell population,
+    this function obtains the probability of that population in microenvironment :math:`e`.
 
     Parameters
     ----------
     adata : anndata.AnnData
         Annotated data matrix.
     group : str
-        The label of the cell population (e.g., a specific cell type) to estimate density for.
+        The label of the cell population (e.g., a specific cell type) to estimate.
     cluster_key : str
         Key in `adata.obs` containing the cell type/cluster labels.
     max_cell_num : int, optional
-        Maximum number of cells to sample from the group for density estimation. 
-        Default is 1000.
+        Sample size of the Monte Carlo estimators. Default is 1000.
+    method : {"independent", "stratified", "exact"}, optional
+        Default ``"independent"`` reproduces mievformer <= 0.3.0 exactly (independent numerator and
+        denominator samples; not bounded by one, clipped at one when ``clip=True``; estimates of different
+        populations do not sum to one). ``"exact"`` (all cells as reference) and ``"stratified"``
+        (normalised over all populations of ``cluster_key``) lie in [0, 1] and sum to one over populations.
+        New analyses should prefer ``"exact"``, or :func:`estimate_population_probability` for all
+        populations at once.
+    clip : bool, optional
+        Clip the ``"independent"`` estimate at one (legacy default). Ignored by the other methods.
+    random_state : None, int or numpy.random.RandomState, optional
+        Seed for the sampling estimators; ``None`` uses NumPy's global random state (legacy behaviour).
 
     Returns
     -------
     anndata.AnnData
-        The input AnnData object updated with a new column in `obs` (e.g., `{group}_density`)
-        representing the estimated density of the specified population for each cell's microenvironment.
+        The input AnnData object updated with ``obs['{group}_density']``.
     """
-    wl.estimate_population_density(adata, group, cluster_key, max_cell_num)
+    wl.estimate_population_density(adata, group, cluster_key, max_cell_num, method=method, clip=clip,
+                                   random_state=random_state)
     return adata
 
 def analyze_density_correlation(adata, density_col, gene_list=None, file_path=None):

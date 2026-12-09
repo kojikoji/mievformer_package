@@ -13,11 +13,24 @@
   padded and excluded from attention with a key-padding mask.
 - `neighbour_distance_quantile` to choose cutoffs from the distribution of the
   distance to the k-th nearest cell.
+- `estimate_population_probability(adata, cluster_key, method="exact", ...)` estimates the conditional
+  population probability of every population of a labelling at once and stores it in
+  `obsm['population_probability']` (rows sum to one), `uns['population_probability']` and
+  `obs['<population>_density']`. Methods: `"exact"` (all cells as reference; chunked; float64
+  log-sum-exp), `"stratified"` (per-population samples of `min(|C|, max_cell_num)` cells, normalised over
+  populations) and `"independent"` (legacy estimator, unclipped).
+- `estimate_population_density` gains `method` (`"independent"` default, `"stratified"`, `"exact"`),
+  `clip` (default `True`) and `random_state` arguments.
 
 ### Unchanged
 
 - With `radius=None` and `max_dist=None` (default) the fixed
   `neighbor_num`-nearest-cell neighbourhood and all outputs are unchanged.
+- Calls of `estimate_population_density` without the new arguments return exactly the same values as in
+  0.3.0 (independent numerator/denominator samples, clipped at one, global NumPy random state).
+  Note that this legacy estimate is not bounded by one before clipping and that estimates of different
+  populations do not sum to one; new analyses should use `method="exact"` or
+  `estimate_population_probability`.
 
 ## Version 0.3.0 (2026)
 

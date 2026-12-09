@@ -62,6 +62,9 @@ adata = mf.estimate_population_density(
     max_cell_num=min(1000, adata.n_obs),
 )
 # Estimates are stored in adata.obs['TypeA_density'].
+# The default (method="independent") reproduces earlier releases; its values are not
+# normalised across populations. For exact probabilities of all populations (rows sum to one):
+# mf.estimate_population_probability(adata, cluster_key="cell_type", method="exact")
 
 # Relate TypeA-enriched contexts to expression variation within TypeB cells.
 query = adata[adata.obs["cell_type"] == "TypeB"].copy()

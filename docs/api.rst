@@ -65,6 +65,13 @@ membership profiles and visualizes them.
 
 .. autofunction:: mievformer.estimate_population_density
 
+``estimate_population_probability`` computes the conditional population probability of all populations
+of a labelling at once. With ``method="exact"`` (default) every cell is used as reference, so values lie in
+[0, 1] and sum to one over populations; ``"stratified"`` samples each population and is also normalised;
+``"independent"`` is the legacy estimator used by ``estimate_population_density`` by default.
+
+.. autofunction:: mievformer.estimate_population_probability
+
 .. autofunction:: mievformer.analyze_density_correlation
 
 .. autofunction:: mievformer.analyze_niche_membership
