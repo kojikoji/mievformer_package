@@ -138,6 +138,66 @@ def _scale_spatial_coordinates(adata, batch_key, order, neighbor_num):
     }
 
 
+def _neighbourhood_limits(radius, max_dist, max_neighbors, min_neighbors, scale, order, group_size=None):
+    """Convert user distance limits (units of the input obsm['spatial']) to dataset kwargs.
+
+    Returns an empty dict when no distance limit is requested, so that the
+    default fixed-size neighbourhood path is used unchanged.
+    """
+    if radius is None and max_dist is None:
+        if max_neighbors is not None:
+            raise ValueError('max_neighbors requires radius')
+        return {}
+    if radius is not None and max_neighbors is None:
+        raise ValueError('radius neighbourhoods require max_neighbors (a cap on the neighbourhood size)')
+
+    def convert(value):
+        if value is None:
+            return None
+        if isinstance(value, dict):
+            missing = [sample for sample in order if str(sample) not in {str(k) for k in value}]
+            if missing:
+                raise ValueError(f'distance limits are missing for samples: {missing}')
+            lookup = {str(k): float(v) for k, v in value.items()}
+            return {str(sample): lookup[str(sample)] / float(scale) for sample in order}
+        return float(value) / float(scale)
+
+    kwargs = {'min_neighbors': 0 if min_neighbors is None else int(min_neighbors)}
+    if radius is not None:
+        kwargs['radius'] = convert(radius)
+        cap = int(max_neighbors)
+        if group_size is not None:
+            cap = min(cap, int(group_size))
+        kwargs['max_neighbors'] = cap
+    if max_dist is not None:
+        kwargs['max_dist'] = convert(max_dist)
+    return kwargs
+
+
+def neighbour_distance_quantile(adata, k=100, q=0.5, batch_key=None, spatial_key='spatial'):
+    """Quantile of the distance to the k-th nearest cell (counting the cell itself).
+
+    Useful to choose ``radius``/``max_dist`` for :func:`optimize_nicheformer`:
+    e.g. ``q=0.5`` with ``k=neighbor_num`` gives a cutoff at which the median
+    cell keeps its default neighbourhood size. Distances are in the units of
+    ``adata.obsm[spatial_key]`` and are computed within each sample when
+    ``batch_key`` is given (a ``{sample: value}`` dict is then returned).
+    """
+    spatial = np.asarray(adata.obsm[spatial_key], dtype=np.float64)
+    if batch_key is None:
+        groups = [(None, np.arange(adata.n_obs))]
+    else:
+        labels = adata.obs[batch_key].astype(str).to_numpy()
+        groups = [(sample, np.flatnonzero(labels == sample)) for sample in pd.unique(labels)]
+    values = {}
+    for sample, idx in groups:
+        if idx.size < int(k):
+            raise ValueError(f'sample {sample!r} has fewer than k={k} cells')
+        dist = NearestNeighbors(n_neighbors=int(k)).fit(spatial[idx]).kneighbors(spatial[idx])[0][:, -1]
+        values[sample] = float(np.quantile(dist, float(q)))
+    return values[None] if batch_key is None else values
+
+
 def _split_one_group(group, neighbor_num):
     if group.n_obs < 4:
         raise ValueError('Each spatial sample needs at least four cells')
@@ -211,6 +271,10 @@ def optimize(
     leiden_resolution,
     umap_min_dist,
     random_state,
+    radius=None,
+    max_dist=None,
+    max_neighbors=None,
+    min_neighbors=5,
 ):
     """Implement the public optimize_nicheformer pipeline."""
     mode = str(representation_mode).strip().lower()
@@ -249,15 +313,19 @@ def optimize(
     )
     train_neighbor_num = min(int(neighbor_num), _minimum_group_size(train_adata, batch_key))
     val_neighbor_num = min(int(neighbor_num), _minimum_group_size(val_adata, batch_key))
+    spatial_scale = float(result.uns['mievformer_spatial_scale']['scale'])
+    limit_args = (radius, max_dist, max_neighbors, min_neighbors, spatial_scale, batch_order)
     ds_train = wl.adata2ds(
         train_adata,
         neighbor_num=train_neighbor_num,
         batch_key=batch_key,
+        **_neighbourhood_limits(*limit_args, group_size=_minimum_group_size(train_adata, batch_key)),
     )
     ds_val = wl.adata2ds(
         val_adata,
         neighbor_num=val_neighbor_num,
         batch_key=batch_key,
+        **_neighbourhood_limits(*limit_args, group_size=_minimum_group_size(val_adata, batch_key)),
     )
 
     log_dir = os.path.dirname(os.fspath(model_path))
@@ -312,8 +380,34 @@ def optimize(
     )
     torch.save(model.state_dict(), model_path)
 
-    ds_full = wl.adata2ds(result, neighbor_num=int(neighbor_num), batch_key=batch_key)
+    full_limits = _neighbourhood_limits(*limit_args, group_size=_minimum_group_size(result, batch_key))
+    ds_full = wl.adata2ds(result, neighbor_num=int(neighbor_num), batch_key=batch_key, **full_limits)
     raw_e = utils.output_niche_rep(ds_full, model, batch_size=int(batch_size)).numpy()
+    if full_limits:
+        if batch_key is not None:
+            realised = np.concatenate([d.neighbor_lengths.numpy() for d in ds_full.ds_dict.values()])
+        else:
+            realised = ds_full.neighbor_lengths.numpy()
+    else:
+        realised = np.full(result.n_obs, int(neighbor_num))
+    neighbourhood_record = {
+        'neighbor_num': int(neighbor_num),
+        'distance_limited': bool(full_limits),
+        'distance_units': 'input obsm[spatial] units',
+        'realised_size_mean': float(np.mean(realised)),
+        'realised_size_min': int(np.min(realised)),
+        'realised_size_max': int(np.max(realised)),
+    }
+    for key, value in (('radius', radius), ('max_dist', max_dist)):
+        if value is not None:
+            neighbourhood_record[key] = (
+                {str(k): float(v) for k, v in value.items()} if isinstance(value, dict) else float(value)
+            )
+    if full_limits:
+        neighbourhood_record['min_neighbors'] = int(min_neighbors)
+        if max_neighbors is not None:
+            neighbourhood_record['max_neighbors'] = int(max_neighbors)
+    result.uns['mievformer_neighbourhood'] = neighbourhood_record
     result.obsm['e'] = np.asarray(raw_e, dtype=np.float32)
     if resolved_batch_correct:
         ordered_labels = result.obs[batch_key].astype(str).to_numpy()
@@ -396,6 +490,10 @@ def calculate_weights(
     neighbor_num,
     latent_dim,
     cellrep_key,
+    radius=None,
+    max_dist=None,
+    max_neighbors=None,
+    min_neighbors=5,
 ):
     """Calculate score-function weights while respecting the raw-e contract."""
     adata.obsm['nf_cellrep'] = _cell_representation(adata, cellrep_key)
@@ -421,7 +519,18 @@ def calculate_weights(
     has_raw = raw_key in adata.obsm if raw_key else 'e' in adata.obsm
     if not has_raw:
         ordered, positions = _ordered_by_batch(adata, batch_key, order, labels)
-        ds = wl.adata2ds(ordered, neighbor_num=int(neighbor_num), batch_key=batch_key)
+        if radius is None and max_dist is None:
+            ds = wl.adata2ds(ordered, neighbor_num=int(neighbor_num), batch_key=batch_key)
+        else:
+            # distance-limited neighbourhoods: use the same coordinate scaling as training
+            ordered = ordered.copy()
+            _scale_spatial_coordinates(ordered, batch_key=batch_key, order=order, neighbor_num=int(neighbor_num))
+            scale = float(ordered.uns['mievformer_spatial_scale']['scale'])
+            ds = wl.adata2ds(
+                ordered, neighbor_num=int(neighbor_num), batch_key=batch_key,
+                **_neighbourhood_limits(radius, max_dist, max_neighbors, min_neighbors, scale, order,
+                                        group_size=_minimum_group_size(ordered, batch_key)),
+            )
         ordered_raw = utils.output_niche_rep(ds, model).numpy()
         raw = np.empty_like(ordered_raw)
         raw[positions] = ordered_raw

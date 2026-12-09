@@ -28,6 +28,10 @@ def optimize_nicheformer(
     leiden_resolution=0.5,
     umap_min_dist=0.1,
     random_state=0,
+    radius=None,
+    max_dist=None,
+    max_neighbors=None,
+    min_neighbors=5,
 ):
     """Train Mievformer and create its standard niche representation.
 
@@ -62,6 +66,32 @@ def optimize_nicheformer(
     niche_n_neighbors : int, default 15
         Number of neighbors for the CA-based Scanpy graph. This is independent
         of neighbor_num, which controls spatial context during training.
+    neighbor_num : int, default 100
+        Spatial neighbourhood size (number of nearest cells, including the
+        centre cell) supplied to the model. Coordinates are normalised by the
+        mean distance to the neighbor_num-th nearest cell.
+    radius : float or dict, optional
+        Fixed distance cutoff, in the units of ``adata.obsm['spatial']``: every
+        cell within ``radius`` of the centre is used, up to ``max_neighbors``
+        nearest cells (required). Neighbourhoods then vary in size; padded
+        positions are masked out of attention. A ``{sample: radius}`` dict
+        sets a cutoff per value of ``batch_key``.
+    max_dist : float or dict, optional
+        Maximum-distance threshold applied to the ``neighbor_num`` nearest
+        cells (same units/forms as ``radius``): neighbours farther than
+        ``max_dist`` are discarded, which only affects sparse regions.
+    max_neighbors : int, optional
+        Cap on the neighbourhood size (including the centre) for ``radius``.
+    min_neighbors : int, default 5
+        With ``radius``/``max_dist``, the centre cell and its ``min_neighbors``
+        nearest other cells are always kept regardless of distance. Ignored
+        when no distance limit is set.
+
+        With ``radius=None`` and ``max_dist=None`` (default) the fixed
+        ``neighbor_num``-nearest-cell neighbourhood is used exactly as before.
+        :func:`mievformer.neighbour_distance_quantile` helps choose cutoffs
+        (e.g. the median distance to the 100th nearest cell). The trained
+        model must be applied with the same neighbourhood options.
 
     Returns
     -------
@@ -94,7 +124,23 @@ def optimize_nicheformer(
         leiden_resolution=leiden_resolution,
         umap_min_dist=umap_min_dist,
         random_state=random_state,
+        radius=radius,
+        max_dist=max_dist,
+        max_neighbors=max_neighbors,
+        min_neighbors=min_neighbors,
     )
+
+
+def neighbour_distance_quantile(adata, k=100, q=0.5, batch_key=None, spatial_key='spatial'):
+    """Quantile of each cell's distance to its k-th nearest cell (itself counted).
+
+    Returns a float, or a ``{sample: value}`` dict when ``batch_key`` is given
+    (computed within sample), in the units of ``adata.obsm[spatial_key]``.
+    Typical use: ``optimize_nicheformer(..., max_dist=neighbour_distance_quantile(adata, 100, 0.9))``.
+    """
+    from . import pipeline
+
+    return pipeline.neighbour_distance_quantile(adata, k=k, q=q, batch_key=batch_key, spatial_key=spatial_key)
 
 
 def calculate_wb_ez(
@@ -105,6 +151,10 @@ def calculate_wb_ez(
     neighbor_num=100,
     latent_dim=20,
     cellrep_key='X_pca',
+    radius=None,
+    max_dist=None,
+    max_neighbors=None,
+    min_neighbors=5,
 ):
     """Calculate the Mievformer score-function weights.
 
@@ -122,6 +172,10 @@ def calculate_wb_ez(
         neighbor_num=neighbor_num,
         latent_dim=latent_dim,
         cellrep_key=cellrep_key,
+        radius=radius,
+        max_dist=max_dist,
+        max_neighbors=max_neighbors,
+        min_neighbors=min_neighbors,
     )
 
 

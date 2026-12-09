@@ -20,6 +20,8 @@ an existing model.
 
 .. autofunction:: mievformer.calculate_wb_ez
 
+.. autofunction:: mievformer.neighbour_distance_quantile
+
 
 .. _niche-membership:
 

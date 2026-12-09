@@ -12,43 +12,167 @@ from torch.nn import init
 import numpy as np
 from sklearn.neighbors import NearestNeighbors
 
+def distance_limited_neighbourhood(
+    pos: np.ndarray,
+    neighbor_num: int = 100,
+    radius: Optional[float] = None,
+    max_dist: Optional[float] = None,
+    max_neighbors: Optional[int] = None,
+    min_neighbors: Optional[int] = None,
+):
+    """Variable-length spatial neighbourhoods for Mievformer.
+
+    The candidate set is the ``n_candidates`` nearest cells *including the
+    centre cell* (``n_candidates = max_neighbors`` when ``radius`` is given,
+    otherwise ``neighbor_num``). A candidate is kept when its distance to the
+    centre is ``<= threshold`` where ``threshold`` is the smaller of ``radius``
+    and ``max_dist`` (whichever are given). The centre cell and its
+    ``min_neighbors`` nearest non-centre cells are always kept. Candidates are
+    sorted by distance, so kept cells form a prefix of each row.
+
+    Distances are in the units of ``pos`` (i.e. after any coordinate
+    normalisation applied before the dataset is built).
+
+    Returns ``(neighbor_idx, lengths, distances)`` with ``neighbor_idx`` of shape
+    ``[cell_num, n_candidates]``; positions ``>= lengths[i]`` are padding.
+    """
+    if radius is None and max_dist is None:
+        raise ValueError("distance_limited_neighbourhood requires radius and/or max_dist")
+    if radius is not None:
+        if max_neighbors is None:
+            raise ValueError("radius neighbourhoods require an explicit max_neighbors cap")
+        n_candidates = int(max_neighbors)
+    else:
+        if max_neighbors is not None:
+            raise ValueError("max_neighbors is only used together with radius; use neighbor_num with max_dist")
+        n_candidates = int(neighbor_num)
+    thresholds = [float(value) for value in (radius, max_dist) if value is not None]
+    if any((not np.isfinite(value)) or value <= 0 for value in thresholds):
+        raise ValueError("radius/max_dist must be positive and finite")
+    threshold = min(thresholds)
+    keep_min = 0 if min_neighbors is None else int(min_neighbors)
+    if keep_min < 0:
+        raise ValueError("min_neighbors must be non-negative")
+    n_obs = int(np.asarray(pos).shape[0])
+    if n_candidates < 1 or n_candidates > n_obs:
+        raise ValueError(f"number of candidate neighbours ({n_candidates}) must be in [1, n_obs={n_obs}]")
+    if keep_min + 1 > n_candidates:
+        raise ValueError("min_neighbors + 1 must not exceed the candidate count")
+    knn = NearestNeighbors(n_neighbors=n_candidates)
+    knn.fit(pos)
+    distances, neighbor_idx = knn.kneighbors(pos)
+    within = distances <= threshold
+    within[:, : keep_min + 1] = True
+    # kneighbors returns distances in ascending order, so the kept set is the
+    # prefix up to the last within-threshold candidate.
+    lengths = np.where(within.all(axis=1), n_candidates, np.argmin(within, axis=1))
+    lengths = np.maximum(lengths, keep_min + 1).astype(np.int64)
+    return neighbor_idx, lengths, distances
+
+
 class NicheDataSet(torch.utils.data.Dataset):
-    def __init__(self, z: np.array, pos: np.array, neighbor_num: int = 100):
+    def __init__(
+        self,
+        z: np.array,
+        pos: np.array,
+        neighbor_num: int = 100,
+        radius: Optional[float] = None,
+        max_dist: Optional[float] = None,
+        max_neighbors: Optional[int] = None,
+        min_neighbors: Optional[int] = None,
+    ):
         """
         Arguments:
             z: np.array, shape ``[cell_num, latent_dim]``
             pos: np.array, shape ``[cell_num, space_dim]``
-            neighbor_num: int, number of neighbors to consider
+            neighbor_num: int, number of neighbors to consider (including the centre cell)
+            radius: optional distance cutoff (units of ``pos``); requires ``max_neighbors``
+            max_dist: optional maximum distance applied to the ``neighbor_num`` nearest cells
+            max_neighbors: cap on the neighbourhood size for ``radius`` neighbourhoods
+            min_neighbors: number of nearest non-centre cells always kept in distance-limited mode
         store nearest neighors of z in self.zs
         store relative position of nearest neighbors in self.rel_pos
+
+        With ``radius`` and ``max_dist`` both ``None`` (default) every cell has
+        exactly ``neighbor_num`` neighbours and items are ``(zs, rel_pos)``.
+        Otherwise neighbourhoods have variable length, are padded to a common
+        length, and items are ``(zs, rel_pos, key_padding_mask)`` where the
+        boolean mask is ``True`` at padded positions (padded content is zero).
         """
         super().__init__()
         self.z = torch.tensor(z).float()
         self.input_dim = z.shape[-1]
         self.pos = torch.tensor(pos).float()
         self.neighbor_num = neighbor_num
-        self.knn = NearestNeighbors(n_neighbors=neighbor_num)
-        self.knn.fit(pos)
-        self.neighbor_idx = self.knn.kneighbors(pos)[1]
-    
+        self.variable_length = radius is not None or max_dist is not None
+        if not self.variable_length:
+            if max_neighbors is not None or min_neighbors is not None:
+                raise ValueError("max_neighbors/min_neighbors require radius or max_dist")
+            self.knn = NearestNeighbors(n_neighbors=neighbor_num)
+            self.knn.fit(pos)
+            self.neighbor_idx = self.knn.kneighbors(pos)[1]
+        else:
+            self.radius = radius
+            self.max_dist = max_dist
+            self.max_neighbors = max_neighbors
+            self.min_neighbors = min_neighbors
+            neighbor_idx, lengths, distances = distance_limited_neighbourhood(
+                pos,
+                neighbor_num=neighbor_num,
+                radius=radius,
+                max_dist=max_dist,
+                max_neighbors=max_neighbors,
+                min_neighbors=min_neighbors,
+            )
+            self.neighbor_idx = neighbor_idx
+            self.neighbor_lengths = torch.as_tensor(lengths, dtype=torch.long)
+            self.neighbor_distances = distances
+            self.padded_len = neighbor_idx.shape[1]
+
     def __getitem__(self, index: int) -> Tensor:
-        return self.z[self.neighbor_idx[index]], self.pos[self.neighbor_idx[index]] - self.pos[index]
+        if not self.variable_length:
+            return self.z[self.neighbor_idx[index]], self.pos[self.neighbor_idx[index]] - self.pos[index]
+        idx = self.neighbor_idx[index]
+        mask = torch.arange(self.padded_len) >= self.neighbor_lengths[index]
+        zs = self.z[idx].masked_fill(mask[:, None], 0.0)
+        rel_pos = (self.pos[idx] - self.pos[index]).masked_fill(mask[:, None], 0.0)
+        return zs, rel_pos, mask
 
     def __len__(self) -> int:
         return len(self.z)
 
 class MultiNicheDataSet(torch.utils.data.Dataset):
-    def __init__(self, z: np.array, pos: np.array, batchs: np.array, neighbor_num: int = 100):
+    def __init__(
+        self,
+        z: np.array,
+        pos: np.array,
+        batchs: np.array,
+        neighbor_num: int = 100,
+        radius=None,
+        max_dist=None,
+        max_neighbors: Optional[int] = None,
+        min_neighbors: Optional[int] = None,
+    ):
         """
         Arguments:
             z: np.array, shape ``[cell_num, latent_dim]``
             pos: np.array, shape ``[cell_num, space_dim]``
             batch: np.array, shape ``[cell_num]``
             neighbor_num: int, number of neighbors to consider
+            radius, max_dist: optional distance limits (see ``NicheDataSet``);
+                each may be a scalar or a mapping ``{batch: value}`` so that
+                limits can be defined within section
+            max_neighbors, min_neighbors: see ``NicheDataSet``
         store nearest neighors of z in self.zs
         store relative position of nearest neighbors in self.rel_pos
         """
         super().__init__()
+        self.variable_length = radius is not None or max_dist is not None
+
+        def _per_batch(value, batch):
+            if isinstance(value, dict):
+                return value[batch]
+            return value
         self.batchs = np.asarray(batchs).astype(str)
         self.batch_uniq = pd.unique(self.batchs)
         self.batch_nums = (
@@ -57,9 +181,26 @@ class MultiNicheDataSet(torch.utils.data.Dataset):
         expected_batchs = np.concatenate([np.repeat(batch, n) for batch, n in self.batch_nums.items()])
         if not np.array_equal(expected_batchs, self.batchs):
             raise ValueError(f'batchs must be a continous in the order, {self.batch_uniq}.')
-        self.ds_dict = {
-            batch: NicheDataSet(z[self.batchs == batch], pos[self.batchs == batch], neighbor_num) for batch in self.batch_uniq
-        }
+        if not self.variable_length:
+            self.ds_dict = {
+                batch: NicheDataSet(z[self.batchs == batch], pos[self.batchs == batch], neighbor_num) for batch in self.batch_uniq
+            }
+        else:
+            self.ds_dict = {
+                batch: NicheDataSet(
+                    z[self.batchs == batch],
+                    pos[self.batchs == batch],
+                    neighbor_num,
+                    radius=_per_batch(radius, batch),
+                    max_dist=_per_batch(max_dist, batch),
+                    max_neighbors=max_neighbors,
+                    min_neighbors=min_neighbors,
+                )
+                for batch in self.batch_uniq
+            }
+            lengths = {ds.padded_len for ds in self.ds_dict.values()}
+            if len(lengths) != 1:
+                raise ValueError("All sections must share the same padded neighbourhood length")
         self.batch_start = {
             batch: self.batch_nums[:i].sum() for i, batch in enumerate(self.batch_uniq)
         }
@@ -70,8 +211,11 @@ class MultiNicheDataSet(torch.utils.data.Dataset):
     def __getitem__(self, index: int) -> Tensor:
         batch = self.batchs[index]
         ds = self.ds_dict[batch]
-        zs, relpos = ds[index - self.batch_start[batch]]
         batch_one_hot = self.batch_one_hots[batch]
+        if self.variable_length:
+            zs, relpos, mask = ds[index - self.batch_start[batch]]
+            return zs, relpos, batch_one_hot, mask
+        zs, relpos = ds[index - self.batch_start[batch]]
         return zs, relpos, batch_one_hot
 
     def __len__(self) -> int:
@@ -123,11 +267,15 @@ class NicheEncoder(nn.Module):
             nn.Softplus())
         self.stochastic = stochastic
         
-    def forward(self, zs: Tensor, rel_pos: Tensor) -> Tensor:
+    def forward(self, zs: Tensor, rel_pos: Tensor, key_padding_mask: Optional[Tensor] = None) -> Tensor:
         """
         Arguments:
             zs: Tensor, shape ``[batch_size, seq_len, input_dim]``
             rel_pos: Tensor, shape ``[batch_size, seq_len, seq_len, space_dim]``
+            key_padding_mask: optional bool Tensor, shape ``[batch_size, seq_len]``,
+                ``True`` at padded neighbour positions (never at position 0, the
+                masked centre cell). Padded positions are excluded from attention;
+                only the centre-token output is used downstream.
         """
         batch_size, seq_len, input_dim = zs.shape
         zs = rearrange(zs, 'batch_size seq_len input_dim -> seq_len batch_size input_dim')
@@ -135,7 +283,15 @@ class NicheEncoder(nn.Module):
         zs[0] = self.mask_embedding(torch.zeros(batch_size, dtype=torch.long, device=zs.device))
         zs = self.make_input_embedding(zs)
         zs = zs + self.pos_encoder(rel_pos)
-        zs = self.trnasformer_encoder(zs)[0]
+        if key_padding_mask is None:
+            zs = self.trnasformer_encoder(zs)[0]
+        else:
+            key_padding_mask = key_padding_mask.to(device=zs.device, dtype=torch.bool)
+            if key_padding_mask.shape != (batch_size, seq_len):
+                raise ValueError("key_padding_mask must have shape [batch_size, seq_len]")
+            if bool(key_padding_mask[:, 0].any()):
+                raise ValueError("The centre (mask-token) position must never be padded")
+            zs = self.trnasformer_encoder(zs, src_key_padding_mask=key_padding_mask)[0]
         mu = self.h2mu(zs)
         sigma = self.h2sigma(zs)
         qe = torch.distributions.Normal(mu, sigma)
@@ -319,19 +475,40 @@ class NicheFormer(PlBaseModule):
         kld = torch.distributions.kl_divergence(qe, pe).sum(dim=-1)
         return kld
 
+    @staticmethod
+    def _split_padding_mask(others):
+        """Return (others_without_mask, key_padding_mask) for dataset items.
+
+        Distance-limited datasets append a boolean key-padding mask as the
+        last element; fixed-size datasets never yield boolean tensors.
+        """
+        if others and isinstance(others[-1], Tensor) and others[-1].dtype == torch.bool:
+            return list(others[:-1]), others[-1]
+        return list(others), None
+
     def forward_multi_batch(self, *batch):
-        zs, rel_pos, batchs = batch
+        zs, rel_pos, batchs, *rest = batch
+        rest, key_padding_mask = self._split_padding_mask(rest)
+        if rest:
+            raise ValueError("Unexpected extra elements in a multi-section batch")
         z = torch.clone(zs[:, 0])
         # zs = torch.cat([zs, repeat(batchs, 'b s -> b k s', k=zs.size()[1])], dim=-1)
-        e, qe = self.niche_encoder(zs, rel_pos)
+        if key_padding_mask is None:
+            e, qe = self.niche_encoder(zs, rel_pos)
+        else:
+            e, qe = self.niche_encoder(zs, rel_pos, key_padding_mask=key_padding_mask)
         eb = torch.cat([e, batchs], dim=-1)
         lp = self.distributor(eb, z, batch=batchs)
         return e, qe, lp
 
     def forward_one_batch(self, *batch):
         zs, rel_pos, *others = batch
+        others, key_padding_mask = self._split_padding_mask(others)
         z = torch.clone(zs[:, 0])
-        e, qe = self.niche_encoder(zs, rel_pos)
+        if key_padding_mask is None:
+            e, qe = self.niche_encoder(zs, rel_pos)
+        else:
+            e, qe = self.niche_encoder(zs, rel_pos, key_padding_mask=key_padding_mask)
         lp = self.distributor(e, z)
         return e, qe, lp
     

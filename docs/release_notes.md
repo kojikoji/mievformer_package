@@ -1,5 +1,24 @@
 # Release Notes
 
+## Unreleased
+
+### Added
+
+- Optional distance-limited spatial neighbourhoods in `optimize_nicheformer`
+  and `calculate_wb_ez`: `radius` (fixed distance cutoff with a
+  `max_neighbors` cap), `max_dist` (maximum-distance threshold applied to the
+  `neighbor_num` nearest cells) and `min_neighbors` (nearest cells always
+  kept, default 5). Distances are in the units of `obsm['spatial']`; a
+  `{sample: value}` dict sets per-sample cutoffs. Variable-length contexts are
+  padded and excluded from attention with a key-padding mask.
+- `neighbour_distance_quantile` to choose cutoffs from the distribution of the
+  distance to the k-th nearest cell.
+
+### Unchanged
+
+- With `radius=None` and `max_dist=None` (default) the fixed
+  `neighbor_num`-nearest-cell neighbourhood and all outputs are unchanged.
+
 ## Version 0.3.0 (2026)
 
 ### Changed

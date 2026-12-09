@@ -78,6 +78,27 @@ adata = mf.optimize_nicheformer(
 )
 ~~~
 
+### Spatial neighbourhood definition
+
+By default each cell's context is its `neighbor_num=100` nearest cells
+(including itself). Where cell density varies strongly, the context can
+instead be limited by distance (units of `obsm['spatial']`); padded
+positions are masked out of attention:
+
+~~~python
+# keep the 100 nearest cells but drop those farther than the 90th percentile
+# of the distance to the 100th nearest cell (affects only sparse regions)
+cutoff = mf.neighbour_distance_quantile(adata, k=100, q=0.9)
+adata = mf.optimize_nicheformer(adata, model_path="model.pth", max_dist=cutoff)
+
+# fixed-radius neighbourhoods, capped at 200 cells
+r = mf.neighbour_distance_quantile(adata, k=100, q=0.5)
+adata = mf.optimize_nicheformer(adata, model_path="model.pth", radius=r, max_neighbors=200)
+~~~
+
+In both cases the centre and its `min_neighbors=5` nearest cells are always
+kept. The default fixed-size neighbourhood remains the recommended setting.
+
 ## License
 
 MIT License

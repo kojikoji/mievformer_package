@@ -113,11 +113,21 @@ def _module_on_device(module, device):
 
 
 
-def adata2ds(adata, batch_key=None, neighbor_num=100):
+def adata2ds(adata, batch_key=None, neighbor_num=100, radius=None, max_dist=None, max_neighbors=None, min_neighbors=None):
+    """Build a Mievformer dataset.
+
+    ``radius``, ``max_dist``, ``max_neighbors`` and ``min_neighbors`` are the
+    optional distance-limited neighbourhood options of ``nf.NicheDataSet``
+    (distances in the units of ``adata.obsm['spatial']`` as passed here). With
+    all of them ``None`` (default) the fixed ``neighbor_num``-nearest-cell
+    neighbourhood is used unchanged.
+    """
+    limits = dict(radius=radius, max_dist=max_dist, max_neighbors=max_neighbors, min_neighbors=min_neighbors)
+    limits = {key: value for key, value in limits.items() if value is not None}
     if batch_key is None:
-        ds = nf.NicheDataSet(adata.obsm['nf_cellrep'], adata.obsm['spatial'], neighbor_num=neighbor_num)
+        ds = nf.NicheDataSet(adata.obsm['nf_cellrep'], adata.obsm['spatial'], neighbor_num=neighbor_num, **limits)
     else:
-        ds = nf.MultiNicheDataSet(adata.obsm['nf_cellrep'], adata.obsm['spatial'], adata.obs[batch_key].values, neighbor_num=neighbor_num)
+        ds = nf.MultiNicheDataSet(adata.obsm['nf_cellrep'], adata.obsm['spatial'], adata.obs[batch_key].values, neighbor_num=neighbor_num, **limits)
     return ds
     
 
