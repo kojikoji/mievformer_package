@@ -161,6 +161,13 @@ def calculate_wb_ez(
     The function adds obsm['w_e'], obsm['w_z'], and obsm['b_z']. If CA is
     already the default obsm['e'], the preserved obsm['mievformer_raw_e'] is
     used as the distributor input.
+
+    If the AnnData has no niche embedding yet (no obsm['e']), the embedding is
+    recomputed with the model. The coordinates are then scaled as in training
+    (divided by the mean distance to the ``neighbor_num``-th nearest cell,
+    within each sample), so ``neighbor_num`` and the neighbourhood options must
+    equal those used for training. ``adata.obsm['spatial']`` itself is not
+    modified.
     """
     from . import pipeline
 

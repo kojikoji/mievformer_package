@@ -519,18 +519,19 @@ def calculate_weights(
     has_raw = raw_key in adata.obsm if raw_key else 'e' in adata.obsm
     if not has_raw:
         ordered, positions = _ordered_by_batch(adata, batch_key, order, labels)
-        if radius is None and max_dist is None:
-            ds = wl.adata2ds(ordered, neighbor_num=int(neighbor_num), batch_key=batch_key)
-        else:
-            # distance-limited neighbourhoods: use the same coordinate scaling as training
-            ordered = ordered.copy()
-            _scale_spatial_coordinates(ordered, batch_key=batch_key, order=order, neighbor_num=int(neighbor_num))
-            scale = float(ordered.uns['mievformer_spatial_scale']['scale'])
-            ds = wl.adata2ds(
-                ordered, neighbor_num=int(neighbor_num), batch_key=batch_key,
-                **_neighbourhood_limits(radius, max_dist, max_neighbors, min_neighbors, scale, order,
-                                        group_size=_minimum_group_size(ordered, batch_key)),
-            )
+        # The model is trained on coordinates divided by the mean distance to the
+        # neighbor_num-th nearest cell (see ``optimize``), so the same scaling is
+        # applied before the raw embedding is recomputed. ``ordered`` is a private
+        # copy: the caller's obsm['spatial'] is not modified. Coordinates that are
+        # already scaled (an AnnData returned by optimize_nicheformer) have a
+        # scale of one and are left unchanged.
+        _scale_spatial_coordinates(ordered, batch_key=batch_key, order=order, neighbor_num=int(neighbor_num))
+        scale = float(ordered.uns['mievformer_spatial_scale']['scale'])
+        ds = wl.adata2ds(
+            ordered, neighbor_num=int(neighbor_num), batch_key=batch_key,
+            **_neighbourhood_limits(radius, max_dist, max_neighbors, min_neighbors, scale, order,
+                                    group_size=_minimum_group_size(ordered, batch_key)),
+        )
         ordered_raw = utils.output_niche_rep(ds, model).numpy()
         raw = np.empty_like(ordered_raw)
         raw[positions] = ordered_raw
