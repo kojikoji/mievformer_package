@@ -10,7 +10,7 @@ from .api import (
     analyze_niche_membership,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "optimize_nicheformer",

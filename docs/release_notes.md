@@ -1,6 +1,6 @@
 # Release Notes
 
-## Unreleased
+## Version 0.4.0 (2026)
 
 ### Added
 
@@ -31,6 +31,15 @@
   Note that this legacy estimate is not bounded by one before clipping and that estimates of different
   populations do not sum to one; new analyses should use `method="exact"` or
   `estimate_population_probability`.
+
+### Fixed
+
+- `calculate_wb_ez` now scales `obsm['spatial']` as in training (division by the mean distance to the
+  `neighbor_num`-th nearest cell, within each sample) when it has to recompute the niche embedding, that is,
+  when the AnnData has no `obsm['e']`. In 0.3.0 the unscaled coordinates were used in this case, so an
+  embedding recomputed from the original AnnData and a saved model differed from the embedding obtained
+  during training. AnnData objects returned by `optimize_nicheformer` were not affected, because they keep
+  the embedding and scaled coordinates. The caller's coordinates are not modified.
 
 ## Version 0.3.0 (2026)
 
