@@ -40,7 +40,8 @@ order = np.ravel(np.column_stack([
 adata = sc.AnnData(
     counts[order],
     obs=pd.DataFrame(
-        {'sample': labels[order]},
+        {'sample': labels[order],
+         'cell_type': np.where(spatial[order, 0] < 4, 'TypeA', 'TypeB')},
         index=[f'cell_{i:03d}' for i in range(120)],
     ),
 )
@@ -100,8 +101,29 @@ sc.pl.umap(adata, color=['sample', 'leiden_e'])
 ~~~
 
 With real data, add available cell-type or tissue-region annotations to the
-plot to assess biological structure. The synthetic example above contains only
-sample labels.
+plot to assess biological structure. The synthetic cell types in this
+example illustrate the calculation only.
+
+## Choose a reference for population probabilities
+
+The population estimator uses all cells you pass to it as the reference.
+Running it on the joint object pools samples. To estimate probabilities
+within each sample, first train the shared model. Then use a copy of each
+sample with its fitted weights. With a `cell_type` annotation, the following
+example returns the rows in the original order. It fills in zeros for
+populations absent from a sample.
+
+~~~python
+import pandas as pd
+
+by_sample = []
+for sample in adata.obs["sample"].unique():
+    part = adata[adata.obs["sample"] == sample].copy()
+    mf.estimate_population_probability(part, "cell_type", write_obs=False)
+    by_sample.append(part.obsm["population_probability"])
+within_sample = pd.concat(by_sample).fillna(0).loc[adata.obs_names]
+np.testing.assert_allclose(within_sample.sum(axis=1), 1.0)
+~~~
 
 ## Retain sample information for reproducibility
 

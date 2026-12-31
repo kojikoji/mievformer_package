@@ -63,13 +63,8 @@ given a population labeled ``TypeA`` in ``obs['cell_type']``:
 
 .. code-block:: python
 
-   # Estimate the probability of TypeA in each local tissue context
-   adata = mf.estimate_population_density(
-       adata,
-       group="TypeA",
-       cluster_key="cell_type",
-       max_cell_num=min(1000, adata.n_obs),
-   )
+   # Estimate all populations jointly, including TypeA
+   mf.estimate_population_probability(adata, cluster_key="cell_type")
 
    # Find expression signatures of TypeA-enriched contexts within TypeB cells
    query = adata[adata.obs["cell_type"] == "TypeB"].copy()

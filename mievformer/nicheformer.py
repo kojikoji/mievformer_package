@@ -12,6 +12,22 @@ from torch.nn import init
 import numpy as np
 from sklearn.neighbors import NearestNeighbors
 
+
+def _centred_neighbours(knn, pos):
+    """Keep the queried cell at the masked position, even on coordinate ties."""
+    distances, indices = knn.kneighbors(pos)
+    # With more coincident cells than slots, sklearn can omit the query itself.
+    # Insert it once, dropping the last neighbour only when necessary.
+    for i in np.flatnonzero(indices[:, 0] != np.arange(len(indices))):
+        hits = np.flatnonzero(indices[i] == i)
+        end = hits[0] if hits.size else indices.shape[1] - 1
+        indices[i, 1:end + 1] = indices[i, :end]
+        distances[i, 1:end + 1] = distances[i, :end]
+        indices[i, 0] = i
+        distances[i, 0] = 0
+    return distances, indices
+
+
 def distance_limited_neighbourhood(
     pos: np.ndarray,
     neighbor_num: int = 100,
@@ -28,7 +44,8 @@ def distance_limited_neighbourhood(
     centre is ``<= threshold`` where ``threshold`` is the smaller of ``radius``
     and ``max_dist`` (whichever are given). The centre cell and its
     ``min_neighbors`` nearest non-centre cells are always kept. Candidates are
-    sorted by distance, so kept cells form a prefix of each row.
+    sorted by distance, so kept cells form a prefix of each row. Both counts
+    are limited by the number of cells available in this sample or split.
 
     Distances are in the units of ``pos`` (i.e. after any coordinate
     normalisation applied before the dataset is built).
@@ -53,20 +70,24 @@ def distance_limited_neighbourhood(
     keep_min = 0 if min_neighbors is None else int(min_neighbors)
     if keep_min < 0:
         raise ValueError("min_neighbors must be non-negative")
-    n_obs = int(np.asarray(pos).shape[0])
-    if n_candidates < 1 or n_candidates > n_obs:
-        raise ValueError(f"number of candidate neighbours ({n_candidates}) must be in [1, n_obs={n_obs}]")
+    pos = np.asarray(pos)
+    if n_candidates < 1 or not len(pos):
+        raise ValueError("At least one cell and a positive candidate count are required")
     if keep_min + 1 > n_candidates:
         raise ValueError("min_neighbors + 1 must not exceed the candidate count")
-    knn = NearestNeighbors(n_neighbors=n_candidates)
+    n_candidates = min(n_candidates, len(pos))
+    # Euclidean differences avoid cancellation in the brute-force dot product.
+    knn = NearestNeighbors(n_neighbors=n_candidates, algorithm="kd_tree")
     knn.fit(pos)
-    distances, neighbor_idx = knn.kneighbors(pos)
-    within = distances <= threshold
-    within[:, : keep_min + 1] = True
-    # kneighbors returns distances in ascending order, so the kept set is the
-    # prefix up to the last within-threshold candidate.
-    lengths = np.where(within.all(axis=1), n_candidates, np.argmin(within, axis=1))
-    lengths = np.maximum(lengths, keep_min + 1).astype(np.int64)
+    distances, neighbor_idx = _centred_neighbours(knn, pos)
+    # Rounding of the two endpoints grows with their coordinates, even for
+    # short edges. For a point x and a neighbour on the boundary, the latter's
+    # norm is at most ||x|| + threshold. Also allow for rounding of the norm.
+    eps = np.finfo(pos.dtype if pos.dtype.kind == "f" else np.float64).eps
+    norms = np.linalg.norm(pos.astype(np.float64, copy=False), axis=1, keepdims=True)
+    tolerance = eps * (norms + 2 * threshold)
+    within = distances <= threshold + tolerance
+    lengths = np.maximum(within.sum(axis=1), min(keep_min + 1, n_candidates))
     return neighbor_idx, lengths, distances
 
 
@@ -110,7 +131,7 @@ class NicheDataSet(torch.utils.data.Dataset):
                 raise ValueError("max_neighbors/min_neighbors require radius or max_dist")
             self.knn = NearestNeighbors(n_neighbors=neighbor_num)
             self.knn.fit(pos)
-            self.neighbor_idx = self.knn.kneighbors(pos)[1]
+            self.neighbor_idx = _centred_neighbours(self.knn, pos)[1]
         else:
             self.radius = radius
             self.max_dist = max_dist
@@ -198,9 +219,15 @@ class MultiNicheDataSet(torch.utils.data.Dataset):
                 )
                 for batch in self.batch_uniq
             }
-            lengths = {ds.padded_len for ds in self.ds_dict.values()}
-            if len(lengths) != 1:
-                raise ValueError("All sections must share the same padded neighbourhood length")
+            # Each sample keeps its own candidates. Extend only the padded
+            # width so that batches spanning several samples can be stacked.
+            width = max(ds.padded_len for ds in self.ds_dict.values())
+            for ds in self.ds_dict.values():
+                if ds.padded_len < width:
+                    pad = ((0, 0), (0, width - ds.padded_len))
+                    ds.neighbor_idx = np.pad(ds.neighbor_idx, pad)
+                    ds.neighbor_distances = np.pad(ds.neighbor_distances, pad, constant_values=np.inf)
+                    ds.padded_len = width
         self.batch_start = {
             batch: self.batch_nums[:i].sum() for i, batch in enumerate(self.batch_uniq)
         }

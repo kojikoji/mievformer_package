@@ -51,25 +51,24 @@ adata = mf.calculate_niche_density_ratio(adata)
 adata = mf.calculate_niche_cluster_membership(adata)
 ~~~
 
-For a target population labeled `TypeA` in `obs['cell_type']`, estimate its
-conditional probability in every cell's local context:
+For a population labeled `TypeA` in `obs['cell_type']`, estimate its conditional
+probability alongside the other populations. Use the whole tissue before
+selecting the cells for expression analysis.
 
 ~~~python
-adata = mf.estimate_population_density(
-    adata,
-    group="TypeA",
-    cluster_key="cell_type",
-    max_cell_num=min(1000, adata.n_obs),
-)
-# Estimates are stored in adata.obs['TypeA_density'].
-# The default (method="independent") reproduces earlier releases; its values are not
-# normalised across populations. For exact probabilities of all populations (rows sum to one):
-# mf.estimate_population_probability(adata, cluster_key="cell_type", method="exact")
+mf.estimate_population_probability(adata, cluster_key="cell_type", method="exact")
+probabilities = adata.obsm["population_probability"]
 
 # Relate TypeA-enriched contexts to expression variation within TypeB cells.
 query = adata[adata.obs["cell_type"] == "TypeB"].copy()
 corrs = mf.analyze_density_correlation(query, density_col="TypeA_density")
 ~~~
+
+For large data, use `method="stratified", max_cell_num=1000, random_state=0`
+to sample each population. Both methods give rows that sum to one. Call the
+function once for all groups to use a shared reference draw. The older
+`estimate_population_density` retains the independent estimator by default
+for reproducing previous analyses. Its estimates need not sum to one.
 
 For multiple slices, supply the sample column when training:
 
@@ -81,26 +80,33 @@ adata = mf.optimize_nicheformer(
 )
 ~~~
 
+Population estimates use all cells in the AnnData as their reference,
+including across samples. To estimate probabilities within each sample,
+apply the estimator separately to each sample after training. See the
+[multi-sample example](https://github.com/kojikoji/mievformer_package/blob/v0.4.0/docs/tutorials/multi_batch.md).
+
 ### Spatial neighbourhood definition
 
-By default each cell's context is its `neighbor_num=100` nearest cells
-(including itself). Where cell density varies strongly, the context can
-instead be limited by distance (units of `obsm['spatial']`); padded
-positions are masked out of attention:
+The default context consists of the nearest `neighbor_num=100` cells,
+including the centre. Distance limits use the input coordinates' units.
+To compare alternatives, start both fits from the same original AnnData
+and save each model separately.
 
 ~~~python
-# keep the 100 nearest cells but drop those farther than the 90th percentile
-# of the distance to the 100th nearest cell (affects only sparse regions)
+# Limit the nearest 100 cells by the 90th percentile of the 100th distance.
 cutoff = mf.neighbour_distance_quantile(adata, k=100, q=0.9)
-adata = mf.optimize_nicheformer(adata, model_path="model.pth", max_dist=cutoff)
+limited = mf.optimize_nicheformer(adata, model_path="limited.pth", max_dist=cutoff)
 
-# fixed-radius neighbourhoods, capped at 200 cells
+# Cap each radius-based neighbourhood at 200 cells.
 r = mf.neighbour_distance_quantile(adata, k=100, q=0.5)
-adata = mf.optimize_nicheformer(adata, model_path="model.pth", radius=r, max_neighbors=200)
+radial = mf.optimize_nicheformer(adata, model_path="radial.pth", radius=r, max_neighbors=200)
 ~~~
 
-In both cases the centre and its `min_neighbors=5` nearest cells are always
-kept. The default fixed-size neighbourhood remains the recommended setting.
+Each sample retains the centre and up to `min_neighbors=5` nearest other
+cells even beyond the cutoff. Shorter contexts use masked padding. When
+reconstructing a missing raw embedding with `calculate_wb_ez`, pass the
+same options as for training. The returned training object retains the
+original scale and distance settings in `uns`.
 
 ## License
 

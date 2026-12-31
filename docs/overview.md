@@ -96,10 +96,10 @@ $$
 This is the probability that a central cell belongs to population $C$, given its
 surrounding tissue context. Evaluating it at each cell location creates a
 continuous map of contexts enriched for that population.
-{func}`mievformer.estimate_population_density` estimates this quantity from
-sampled cell states and stores it in `adata.obs['<group>_density']`. Despite the
-historical API name, the quantity is a conditional population probability, not
-a count per unit area.
+{func}`mievformer.estimate_population_probability` evaluates all populations in
+a single call. Its exact and stratified estimates sum to one for each context.
+The older {func}`mievformer.estimate_population_density` defaults to independent
+sampling for individual populations. Its estimates need not sum to one.
 
 ### Linking molecular variation to local tissue organization
 
@@ -124,6 +124,13 @@ model on sample identity. The learned relationship measures enrichment relative
 to each sample's own cell-state distribution. Balanced reference profiles then
 provide a shared representation for comparing niches across slices.
 
-The [multi-batch tutorial](tutorials/multi_batch.md) demonstrates the workflow.
+The population estimators use the empirical distribution of **all supplied
+cells** as their reference. This pooled reference differs from the
+sample-conditioned reference used during training. A population absent
+from one sample can therefore receive positive probability there when
+the pooled reference includes that population in another sample. The
+[multi-batch tutorial](tutorials/multi_batch.md) shows how to compute
+probabilities within each sample instead.
+
 Sample conditioning and reference metadata are retained in the result to make
 the analysis reproducible.

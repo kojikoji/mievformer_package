@@ -131,12 +131,8 @@ In the other direction, the same learned relationship estimates the probability
 of a target population given a local tissue context. Here, TypeA is the target:
 
 ~~~python
-adata = mf.estimate_population_density(
-    adata,
-    group='TypeA',
-    cluster_key='cell_type',
-    max_cell_num=30,
-)
+mf.estimate_population_probability(adata, cluster_key='cell_type', method='exact')
+np.testing.assert_allclose(adata.obsm['population_probability'].sum(axis=1), 1.0)
 sc.pl.embedding(adata, basis='spatial', color='TypeA_density')
 ~~~
 

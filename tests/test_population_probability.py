@@ -2,6 +2,7 @@ import numpy as np
 import pandas as pd
 import anndata
 import pytest
+import torch
 from scipy.special import logsumexp
 
 from mievformer import api
@@ -113,3 +114,109 @@ def test_invalid_method_raises(scored_adata):
         api.estimate_population_probability(scored_adata, "cell_type", method="subset")
     with pytest.raises(ValueError):
         api.estimate_population_density(scored_adata, "A", "cell_type", method="bogus")
+
+
+def test_stratified_group_defaults_share_reference_draw(scored_adata):
+    api.estimate_population_probability(scored_adata, "cell_type", method="stratified",
+                                        max_cell_num=3, random_state=0, write_obs=False)
+    frame = scored_adata.obsm["population_probability"]
+    for group in frame.columns:
+        api.estimate_population_density(scored_adata, group, "cell_type", method="stratified", max_cell_num=3)
+        np.testing.assert_array_equal(scored_adata.obs[f"{group}_density"], frame[group])
+    columns = [f"{group}_density" for group in frame.columns]
+    np.testing.assert_allclose(scored_adata.obs[columns].sum(axis=1), 1, atol=1e-12)
+
+
+def test_independent_small_dataset_uses_available_cells(scored_adata):
+    expected = dense_exact(scored_adata)
+    api.estimate_population_probability(scored_adata, "cell_type", method="independent", random_state=7)
+    np.testing.assert_allclose(scored_adata.obsm["population_probability"], expected, atol=1e-5)
+    assert scored_adata.uns["population_probability"]["denominator_sample_size"] == scored_adata.n_obs
+    api.estimate_population_density(scored_adata, "A", "cell_type", random_state=7)
+    np.testing.assert_allclose(scored_adata.obs["A_density"], expected["A"], atol=1e-5)
+
+
+def test_population_names_roundtrip_and_single_group_lookup(scored_adata, tmp_path):
+    # A literal escape must not collide with the encoded name for B/T.
+    labels = ["B", "B/T", "~422f54", "_index"]
+    scored_adata.obs["cell_type"] = scored_adata.obs["cell_type"].cat.rename_categories(labels)
+    expected = dense_exact(scored_adata)
+    api.estimate_population_probability(scored_adata, "cell_type", key_added="probs")
+    path = tmp_path / "probs.h5ad"
+    scored_adata.write_h5ad(path)
+    result = anndata.read_h5ad(path)
+    meta = result.uns["probs"]
+    assert meta["reference_scope"] == "all_input_cells"
+    columns = dict(zip(meta["populations"], meta["population_columns"]))
+    assert set(columns) == set(labels) and columns["B"] == "B"
+    assert len(set(columns.values())) == len(labels)
+    for label, column in columns.items():
+        np.testing.assert_allclose(result.obsm["probs"][column], expected[label], atol=1e-5)
+        np.testing.assert_allclose(result.obs[f"{column}_density"], expected[label], atol=1e-5)
+    out = f"{columns['B/T']}_density"
+    for method in ("independent", "stratified", "exact"):
+        del result.obs[out]
+        api.estimate_population_density(result, "B/T", "cell_type", method=method, random_state=1)
+        np.testing.assert_allclose(result.obs[out], expected["B/T"], atol=1e-5)
+
+
+@pytest.mark.parametrize("size", [0, -1, 1.5, True])
+def test_invalid_estimator_sizes_do_not_mutate_results(scored_adata, size):
+    rng = np.random.RandomState(2)
+    with pytest.raises(ValueError, match="chunk_size"):
+        api.estimate_population_probability(scored_adata, "cell_type", chunk_size=size, method="stratified",
+                                            max_cell_num=5, random_state=rng)
+    assert rng.rand() == np.random.RandomState(2).rand()
+    for method in ("independent", "stratified"):
+        with pytest.raises(ValueError, match="max_cell_num"):
+            api.estimate_population_probability(scored_adata, "cell_type", method=method, max_cell_num=size)
+        with pytest.raises(ValueError, match="max_cell_num"):
+            api.estimate_population_density(scored_adata, "A", "cell_type", method=method, max_cell_num=size)
+    assert "population_probability" not in scored_adata.obsm
+    assert "population_probability" not in scored_adata.uns
+    assert list(scored_adata.obs) == ["cell_type"]
+
+
+def test_reject_non_finite_scores_and_unsafe_output_keys(scored_adata):
+    with pytest.raises(ValueError, match="key_added"):
+        api.estimate_population_probability(scored_adata, "cell_type", key_added="bad/path")
+    scored_adata.obsm["w_z"][0, 0] = np.nan
+    with pytest.raises(ValueError, match="w_z"):
+        api.estimate_population_probability(scored_adata, "cell_type")
+    with pytest.raises(ValueError, match="w_z"):
+        api.estimate_population_density(scored_adata, "A", "cell_type")
+    assert "population_probability" not in scored_adata.obsm
+    assert list(scored_adata.obs) == ["cell_type"]
+
+
+@pytest.mark.parametrize("precision", ["highest", "medium"])
+def test_estimator_preserves_matmul_precision(scored_adata, precision):
+    original = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision(precision)
+        wl.estimate_population_probability(scored_adata, "cell_type", device="cpu")
+        assert torch.get_float32_matmul_precision() == precision
+        np.testing.assert_allclose(scored_adata.obsm["population_probability"], dense_exact(scored_adata), atol=1e-5)
+    finally:
+        torch.set_float32_matmul_precision(original)
+
+
+@pytest.mark.parametrize("precision, expected", [("highest", torch.float32), ("medium", torch.float64)])
+def test_legacy_cuda_matmul_precision(monkeypatch, precision, expected):
+    class LegacyMatmul:
+        def __getattr__(self, name):
+            raise AssertionError(f"Unknown attribute {name}")
+
+    monkeypatch.setattr(torch.backends.cuda, "matmul", LegacyMatmul())
+    monkeypatch.setattr(torch, "get_float32_matmul_precision", lambda: precision)
+    assert wl._population_matmul_dtype("cuda") == expected
+
+
+@pytest.mark.parametrize("precision, expected", [("ieee", torch.float32), ("tf32", torch.float64)])
+def test_cuda_backend_precision_takes_precedence(monkeypatch, precision, expected):
+    class Matmul:
+        fp32_precision = precision
+
+    monkeypatch.setattr(torch.backends.cuda, "matmul", Matmul())
+    monkeypatch.setattr(torch, "get_float32_matmul_precision", lambda: pytest.fail("unexpected fallback"))
+    assert wl._population_matmul_dtype("cuda") == expected

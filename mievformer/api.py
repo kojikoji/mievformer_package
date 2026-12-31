@@ -83,12 +83,15 @@ def optimize_nicheformer(
     max_neighbors : int, optional
         Cap on the neighbourhood size (including the centre) for ``radius``.
     min_neighbors : int, default 5
-        With ``radius``/``max_dist``, the centre cell and its ``min_neighbors``
-        nearest other cells are always kept regardless of distance. Ignored
-        when no distance limit is set.
+        The centre and its nearest ``min_neighbors`` other cells are kept
+        even beyond the distance limit. Their requested total must fit in
+        the candidate count. Each sample or train/validation split uses
+        at most its own available cells. Smaller samples are padded and
+        masked independently. Ignored for fixed-size neighbourhoods.
 
         With ``radius=None`` and ``max_dist=None`` (default) the fixed
-        ``neighbor_num``-nearest-cell neighbourhood is used exactly as before.
+        ``neighbor_num``-nearest-cell neighbourhood is used. The query cell
+        is always first, even on coordinate ties.
         :func:`mievformer.neighbour_distance_quantile` helps choose cutoffs
         (e.g. the median distance to the 100th nearest cell). The trained
         model must be applied with the same neighbourhood options.
@@ -162,12 +165,15 @@ def calculate_wb_ez(
     already the default obsm['e'], the preserved obsm['mievformer_raw_e'] is
     used as the distributor input.
 
-    If the AnnData has no niche embedding yet (no obsm['e']), the embedding is
-    recomputed with the model. The coordinates are then scaled as in training
-    (divided by the mean distance to the ``neighbor_num``-th nearest cell,
-    within each sample), so ``neighbor_num`` and the neighbourhood options must
-    equal those used for training. ``adata.obsm['spatial']`` itself is not
-    modified.
+    When the raw embedding is missing, pass the same ``neighbor_num``
+    and neighbourhood options as for training. This also works if the
+    CA scores are present and only ``obsm['mievformer_raw_e']`` is missing.
+    The model uses a single mean of within-sample k-th neighbour distances
+    to scale coordinates. On the normalised result of training, matching
+    saved cutoffs are interpreted in the original training input units.
+    New cutoffs use the current spatial units. On a fresh input, supply
+    cutoffs in the units of its coordinates. The caller's coordinates
+    remain unchanged.
     """
     from . import pipeline
 
@@ -267,16 +273,25 @@ def calculate_niche_cluster_membership(adata, cluster_key='leiden_e'):
 def estimate_population_probability(adata, cluster_key, method="exact", max_cell_num=1000, random_state=None,
                                     chunk_size=4096, key_added="population_probability", write_obs=True):
     """
-    Estimate the conditional population probability of every population of ``cluster_key`` in every local context.
+    Estimate all conditional population probabilities together.
 
-    By integrating :math:`p(z|e)` over the cell states of each population with the empirical cell-state
-    distribution as reference, this returns, for every cell's context, a probability vector over all
-    populations (rows sum to one). ``method="exact"`` (default) uses all cells as reference;
-    ``"stratified"`` uses per-population samples of ``min(|C|, max_cell_num)`` cells and is normalised over
-    populations; ``"independent"`` is the legacy, unbounded estimator (see
-    :func:`estimate_population_density`). Results: ``obsm[key_added]`` (DataFrame), ``uns[key_added]``
-    (settings) and, if ``write_obs``, ``obs['<population>_density']``.
-    See :func:`mievformer.workflow.estimate_population_probability` for details and properties.
+    Each cell in the supplied AnnData contributes to the reference
+    distribution, including cells from other samples. To use a separate
+    reference for each sample, run this function on each sample's copy
+    after computing the model weights.
+
+    ``method="exact"`` uses every reference cell. ``"stratified"`` samples
+    up to ``max_cell_num`` cells per population. Both normalise each row
+    to one. ``"independent"`` returns legacy estimates without clipping
+    and has no such guarantee. Sampling requires a positive integer
+    ``max_cell_num``. For reproducible sampling, pass an integer
+    ``random_state``. The default uses NumPy's global state.
+    ``chunk_size`` is the positive number of contexts processed per block.
+
+    The returned AnnData holds a DataFrame in ``obsm[key_added]``.
+    The parallel lists ``populations`` and ``population_columns`` in
+    ``uns[key_added]`` map labels to H5AD-safe column names. With
+    ``write_obs=True`` the function also writes ``obs['<column>_density']``.
     """
     wl.estimate_population_probability(adata, cluster_key, method=method, max_cell_num=max_cell_num,
                                        random_state=random_state, chunk_size=chunk_size, key_added=key_added,
@@ -300,23 +315,31 @@ def estimate_population_density(adata, group, cluster_key, max_cell_num=1000, me
     cluster_key : str
         Key in `adata.obs` containing the cell type/cluster labels.
     max_cell_num : int, optional
-        Sample size of the Monte Carlo estimators. Default is 1000.
+        Positive sampling limit, capped at the available cells. Ignored
+        for ``"exact"``.
     method : {"independent", "stratified", "exact"}, optional
-        Default ``"independent"`` reproduces mievformer <= 0.3.0 exactly (independent numerator and
-        denominator samples; not bounded by one, clipped at one when ``clip=True``; estimates of different
-        populations do not sum to one). ``"exact"`` (all cells as reference) and ``"stratified"``
-        (normalised over all populations of ``cluster_key``) lie in [0, 1] and sum to one over populations.
-        New analyses should prefer ``"exact"``, or :func:`estimate_population_probability` for all
-        populations at once.
+        The default ``"independent"`` uses the legacy estimator with separate
+        samples for numerator and denominator. It can exceed one before
+        clipping. ``"exact"`` and ``"stratified"`` normalise over all
+        populations and return the requested column. References pool
+        all supplied cells, including across samples. To compare groups
+        in a single draw, call :func:`estimate_population_probability` once.
     clip : bool, optional
         Clip the ``"independent"`` estimate at one (legacy default). Ignored by the other methods.
     random_state : None, int or numpy.random.RandomState, optional
-        Seed for the sampling estimators; ``None`` uses NumPy's global random state (legacy behaviour).
+        With ``None``, the independent estimator uses NumPy's global state.
+        The single-group stratified estimator uses seed 0 so repeated
+        calls on the same data draw the same references. An integer seed
+        can also be shared across calls. A RandomState object advances
+        between calls and can give different references for each group.
 
     Returns
     -------
     anndata.AnnData
-        The input AnnData object updated with ``obs['{group}_density']``.
+        Updated with ``obs['<column>_density']``. Ordinary labels keep their
+        names. Labels containing a slash or starting with a tilde, empty
+        labels and reserved H5AD names use a tilde followed by the
+        hexadecimal UTF-8 encoding of the original label.
     """
     wl.estimate_population_density(adata, group, cluster_key, max_cell_num, method=method, clip=clip,
                                    random_state=random_state)

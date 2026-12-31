@@ -182,3 +182,28 @@ def test_standard_multibatch_rejects_disabled_batch_correction(tmp_path):
             batch_key='slice',
             batch_correct=False,
         )
+
+
+def test_ca_recovers_positive_axes_lost_to_covariance_roundoff(monkeypatch):
+    # Exercise the failure observed with float32 covariance on a small fit
+    # independently of the local BLAS implementation.
+    rng = np.random.default_rng(301)
+    p = softmax(rng.normal(size=(80, 12)), axis=1).astype(np.float32)
+    original = wl.linalg.eigh
+
+    def lose_last_axis(*args, **kwargs):
+        values, vectors = original(*args, **kwargs)
+        values[0] = -np.finfo(np.float32).eps
+        return values, vectors
+
+    monkeypatch.setattr(wl.linalg, 'eigh', lose_last_axis)
+    basis = wl._fit_reference_probability_ca_basis(p, max_components=5, device='cpu')
+    mass = p.mean(axis=0, dtype=np.float64)
+    standardized = (p - mass) / np.sqrt(mass)
+    expected = np.linalg.eigvalsh(standardized.T @ standardized / (len(p) - 1))[::-1]
+    np.testing.assert_allclose(basis['explained_variance'], expected[:5], rtol=1e-8)
+    np.testing.assert_allclose(basis['explained_variance_ratio'], expected[:5] / expected.sum(), rtol=1e-8)
+
+    # A genuinely rank-one table must still fail when two axes are requested.
+    with pytest.raises(ValueError, match='non-positive eigenvalues'):
+        wl._fit_reference_probability_ca_basis(np.tile(p[:2], (40, 1)), max_components=2, device='cpu')

@@ -2,44 +2,57 @@
 
 ## Version 0.4.0 (2026)
 
-### Added
+### Spatial neighbourhoods
 
-- Optional distance-limited spatial neighbourhoods in `optimize_nicheformer`
-  and `calculate_wb_ez`: `radius` (fixed distance cutoff with a
-  `max_neighbors` cap), `max_dist` (maximum-distance threshold applied to the
-  `neighbor_num` nearest cells) and `min_neighbors` (nearest cells always
-  kept, default 5). Distances are in the units of `obsm['spatial']`; a
-  `{sample: value}` dict sets per-sample cutoffs. Variable-length contexts are
-  padded and excluded from attention with a key-padding mask.
-- `neighbour_distance_quantile` to choose cutoffs from the distribution of the
-  distance to the k-th nearest cell.
-- `estimate_population_probability(adata, cluster_key, method="exact", ...)` estimates the conditional
-  population probability of every population of a labelling at once and stores it in
-  `obsm['population_probability']` (rows sum to one), `uns['population_probability']` and
-  `obs['<population>_density']`. Methods: `"exact"` (all cells as reference; chunked; float64
-  log-sum-exp), `"stratified"` (per-population samples of `min(|C|, max_cell_num)` cells, normalised over
-  populations) and `"independent"` (legacy estimator, unclipped).
-- `estimate_population_density` gains `method` (`"independent"` default, `"stratified"`, `"exact"`),
-  `clip` (default `True`) and `random_state` arguments.
+- `optimize_nicheformer` and `calculate_wb_ez` accept a fixed `radius`
+  with a `max_neighbors` cap, or a `max_dist` cutoff on the nearest
+  `neighbor_num` cells. Use a scalar or a dictionary of cutoffs by sample.
+  `neighbour_distance_quantile` helps choose a cutoff in input coordinate units.
+- The centre and its `min_neighbors` nearest other cells (default 5) are
+  retained when available. Each sample and split uses its own available
+  cells. Shorter contexts have masked padding. Points on the radius boundary
+  are included within coordinate precision.
+- Without distance limits the default remains a fixed number of nearest
+  cells. The centre now always occupies the masked position, even when
+  cells share coordinates. The fitted object records the neighbourhood
+  settings and realised sizes in `uns['mievformer_neighbourhood']`.
 
-### Unchanged
+### Conditional population probabilities
 
-- With `radius=None` and `max_dist=None` (default) the fixed
-  `neighbor_num`-nearest-cell neighbourhood and all outputs are unchanged.
-- Calls of `estimate_population_density` without the new arguments return exactly the same values as in
-  0.3.0 (independent numerator/denominator samples, clipped at one, global NumPy random state).
-  Note that this legacy estimate is not bounded by one before clipping and that estimates of different
-  populations do not sum to one; new analyses should use `method="exact"` or
-  `estimate_population_probability`.
+- Use `estimate_population_probability` once for all populations.
+  `method="exact"` (default) uses all supplied cells as references.
+  `"stratified"` samples up to `max_cell_num` per population. These methods
+  normalise each row to one. `"independent"` gives unclipped legacy estimates
+  that may exceed one and need not sum to one.
+- Both population functions use the cells in the supplied AnnData as a
+  pooled reference. To obtain a within-sample reference, run the estimator
+  on each sample after fitting. See the [multi-sample tutorial](tutorials/multi_batch.md).
+- The single-group `estimate_population_density` keeps the independent
+  estimator, clipping at one and NumPy's global random state by default.
+  Its new stratified mode uses seed 0 when no seed is provided so that
+  repeated calls on the same input use consistent references. A shared
+  integer seed gives reproducible draws across both APIs.
+- Sample sizes are capped by the available cells. Invalid block sizes
+  and sampling counts raise before results are written. The joint estimator
+  records original labels and H5AD-safe column names in `uns[key_added]`
+  and stores its DataFrame in `obsm[key_added]`. Both functions use the
+  same safe names for the optional `obs` columns.
+- Population estimation also works on PyTorch 2.0 CUDA backends that
+  lack the newer `fp32_precision` setting. It preserves the caller's
+  matrix multiplication precision.
 
-### Fixed
+### Model reuse
 
-- `calculate_wb_ez` now scales `obsm['spatial']` as in training (division by the mean distance to the
-  `neighbor_num`-th nearest cell, within each sample) when it has to recompute the niche embedding, that is,
-  when the AnnData has no `obsm['e']`. In 0.3.0 the unscaled coordinates were used in this case, so an
-  embedding recomputed from the original AnnData and a saved model differed from the embedding obtained
-  during training. AnnData objects returned by `optimize_nicheformer` were not affected, because they keep
-  the embedding and scaled coordinates. The caller's coordinates are not modified.
+- Refitting a training result replaces the previous raw embedding, weights
+  and standard representation with outputs from the new model.
+- When the raw embedding is absent, `calculate_wb_ez` scales coordinates
+  on a copy using the mean of the within-sample k-th neighbour distances.
+  Reusing the original cutoffs on the normalised training result also
+  reuses its recorded scale. The caller's coordinates are unchanged.
+- Multi-sample refits preserve row order when previous score arrays are
+  one-dimensional. If roundoff makes a requested CA eigenvalue non-positive,
+  the single-sample fit retries with a double-precision singular value
+  decomposition. A genuinely deficient rank still raises an error.
 
 ## Version 0.3.0 (2026)
 

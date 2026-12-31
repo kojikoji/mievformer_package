@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 
-import anndata
 import numpy as np
 import pandas as pd
 import pytorch_lightning as pl
@@ -96,7 +95,7 @@ def _ordered_by_batch(adata, batch_key, order, labels):
     return ordered, positions
 
 
-def _scale_spatial_coordinates(adata, batch_key, order, neighbor_num):
+def _scale_spatial_coordinates(adata, batch_key, order, neighbor_num, *, distance_limited=False):
     if 'spatial' not in adata.obsm:
         raise KeyError("obsm['spatial'] not found")
     spatial = np.asarray(adata.obsm['spatial'], dtype=np.float64)
@@ -129,7 +128,14 @@ def _scale_spatial_coordinates(adata, batch_key, order, neighbor_num):
     scale = float(np.concatenate(kth_distances).mean())
     if not np.isfinite(scale) or scale <= 0:
         raise ValueError('The spatial reference distance must be finite and positive')
-    adata.obsm['spatial'] = (spatial / scale).astype(np.float32)
+    # A second division by 1 +/- roundoff can reorder equally distant
+    # candidates at the cap on a regular grid.
+    if np.isclose(scale, 1.0, atol=0, rtol=1e-12):
+        scale = 1.0
+    # Keep the extra precision for radius comparisons. The model itself still
+    # receives float32 positions, as on the original fixed-size path.
+    scaled = spatial / scale
+    adata.obsm['spatial'] = scaled if distance_limited else scaled.astype(np.float32)
     adata.uns['mievformer_spatial_scale'] = {
         'scale': scale,
         'neighbor_num': int(neighbor_num),
@@ -138,15 +144,15 @@ def _scale_spatial_coordinates(adata, batch_key, order, neighbor_num):
     }
 
 
-def _neighbourhood_limits(radius, max_dist, max_neighbors, min_neighbors, scale, order, group_size=None):
+def _neighbourhood_limits(radius, max_dist, max_neighbors, min_neighbors, scale, order):
     """Convert user distance limits (units of the input obsm['spatial']) to dataset kwargs.
 
     Returns an empty dict when no distance limit is requested, so that the
     default fixed-size neighbourhood path is used unchanged.
     """
+    if radius is None and max_neighbors is not None:
+        raise ValueError('max_neighbors requires radius')
     if radius is None and max_dist is None:
-        if max_neighbors is not None:
-            raise ValueError('max_neighbors requires radius')
         return {}
     if radius is not None and max_neighbors is None:
         raise ValueError('radius neighbourhoods require max_neighbors (a cap on the neighbourhood size)')
@@ -155,20 +161,19 @@ def _neighbourhood_limits(radius, max_dist, max_neighbors, min_neighbors, scale,
         if value is None:
             return None
         if isinstance(value, dict):
-            missing = [sample for sample in order if str(sample) not in {str(k) for k in value}]
+            if not order:
+                raise ValueError('Per-sample distance limits require batch_key')
+            lookup = {str(k): v for k, v in value.items()}
+            missing = [sample for sample in order if str(sample) not in lookup]
             if missing:
                 raise ValueError(f'distance limits are missing for samples: {missing}')
-            lookup = {str(k): float(v) for k, v in value.items()}
-            return {str(sample): lookup[str(sample)] / float(scale) for sample in order}
+            return {str(sample): float(lookup[str(sample)]) / float(scale) for sample in order}
         return float(value) / float(scale)
 
     kwargs = {'min_neighbors': 0 if min_neighbors is None else int(min_neighbors)}
     if radius is not None:
         kwargs['radius'] = convert(radius)
-        cap = int(max_neighbors)
-        if group_size is not None:
-            cap = min(cap, int(group_size))
-        kwargs['max_neighbors'] = cap
+        kwargs['max_neighbors'] = int(max_neighbors)
     if max_dist is not None:
         kwargs['max_dist'] = convert(max_dist)
     return kwargs
@@ -224,12 +229,14 @@ def _split_training_validation(adata, batch_key, order, neighbor_num):
     for sample in order:
         group = adata[adata.obs[batch_key].astype(str) == sample].copy()
         training, validation = _split_one_group(group, neighbor_num)
-        training_blocks.append(training)
-        validation_blocks.append(validation)
-    concat_kwargs = {'axis': 0, 'merge': 'same', 'uns_merge': 'same'}
+        training_blocks.append(training.obs_names.to_numpy())
+        validation_blocks.append(validation.obs_names.to_numpy())
+    # All rows come from one AnnData with unique names. Select them directly:
+    # concatenation in older AnnData versions expects every obsm value to be
+    # two-dimensional, whereas a previous fit can contain a 1-D b_z.
     return (
-        anndata.concat(training_blocks, **concat_kwargs),
-        anndata.concat(validation_blocks, **concat_kwargs),
+        adata[np.concatenate(training_blocks)].copy(),
+        adata[np.concatenate(validation_blocks)].copy(),
     )
 
 
@@ -285,6 +292,12 @@ def optimize(
     result = adata.copy()
     original_obs_names = result.obs_names.copy()
     result.obsm['nf_cellrep'] = _cell_representation(result, cellrep_key)
+    # A previous fit may have made CA the default and pointed the distributor
+    # to an old raw embedding. Reset only model-owned inputs on this copy.
+    result.uns.pop(wl.MIEVFORMER_DEFAULT_REPRESENTATION_KEY, None)
+    result.uns.pop(wl.MIEVFORMER_CA_KEY, None)
+    for key in (wl.MIEVFORMER_RAW_E_KEY, wl.MIEVFORMER_CA_KEY, 'batch_one_hot'):
+        result.obsm.pop(key, None)
 
     batch_key, batch_order, batch_labels = _batch_context(result, batch_key)
     resolved_batch_correct = wl.resolve_mievformer_batch_correction(
@@ -304,6 +317,7 @@ def optimize(
         batch_key=batch_key,
         order=batch_order,
         neighbor_num=int(neighbor_num),
+        distance_limited=radius is not None or max_dist is not None,
     )
     train_adata, val_adata = _split_training_validation(
         result,
@@ -311,22 +325,21 @@ def optimize(
         order=batch_order,
         neighbor_num=int(neighbor_num),
     )
-    train_neighbor_num = min(int(neighbor_num), _minimum_group_size(train_adata, batch_key))
-    val_neighbor_num = min(int(neighbor_num), _minimum_group_size(val_adata, batch_key))
-    spatial_scale = float(result.uns['mievformer_spatial_scale']['scale'])
-    limit_args = (radius, max_dist, max_neighbors, min_neighbors, spatial_scale, batch_order)
-    ds_train = wl.adata2ds(
-        train_adata,
-        neighbor_num=train_neighbor_num,
-        batch_key=batch_key,
-        **_neighbourhood_limits(*limit_args, group_size=_minimum_group_size(train_adata, batch_key)),
+    limits = _neighbourhood_limits(
+        radius, max_dist, max_neighbors, min_neighbors,
+        result.uns['mievformer_spatial_scale']['scale'], batch_order,
     )
-    ds_val = wl.adata2ds(
-        val_adata,
-        neighbor_num=val_neighbor_num,
-        batch_key=batch_key,
-        **_neighbourhood_limits(*limit_args, group_size=_minimum_group_size(val_adata, batch_key)),
-    )
+
+    def split_dataset(partition):
+        # Only fixed-size datasets need a shared number of real neighbours.
+        # Masked datasets clip locally and pad the smaller samples.
+        k = int(neighbor_num)
+        if not limits:
+            k = min(k, _minimum_group_size(partition, batch_key))
+        return wl.adata2ds(partition, neighbor_num=k, batch_key=batch_key, **limits)
+
+    ds_train = split_dataset(train_adata)
+    ds_val = split_dataset(val_adata)
 
     log_dir = os.path.dirname(os.fspath(model_path))
     model_stem = os.path.splitext(os.path.basename(os.fspath(model_path)))[0]
@@ -336,10 +349,10 @@ def optimize(
         checkpoint_callback = ModelCheckpoint(
             dirpath=os.path.join(log_dir, checkpoint_name)
         )
-        logger = CSVLogger(save_dir=log_dir, version=1, name='lightning_logs')
+        logger = CSVLogger(save_dir=log_dir, name='lightning_logs')
     else:
         checkpoint_callback = ModelCheckpoint(dirpath=checkpoint_name)
-        logger = CSVLogger(save_dir='.', version=1, name='lightning_logs')
+        logger = CSVLogger(save_dir='.', name='lightning_logs')
     accelerator = 'gpu' if torch.cuda.is_available() and int(ngpu) > 0 else 'cpu'
     devices = int(ngpu) if accelerator == 'gpu' else 1
     trainer = pl.Trainer(
@@ -380,10 +393,9 @@ def optimize(
     )
     torch.save(model.state_dict(), model_path)
 
-    full_limits = _neighbourhood_limits(*limit_args, group_size=_minimum_group_size(result, batch_key))
-    ds_full = wl.adata2ds(result, neighbor_num=int(neighbor_num), batch_key=batch_key, **full_limits)
+    ds_full = wl.adata2ds(result, neighbor_num=int(neighbor_num), batch_key=batch_key, **limits)
     raw_e = utils.output_niche_rep(ds_full, model, batch_size=int(batch_size)).numpy()
-    if full_limits:
+    if limits:
         if batch_key is not None:
             realised = np.concatenate([d.neighbor_lengths.numpy() for d in ds_full.ds_dict.values()])
         else:
@@ -392,27 +404,22 @@ def optimize(
         realised = np.full(result.n_obs, int(neighbor_num))
     neighbourhood_record = {
         'neighbor_num': int(neighbor_num),
-        'distance_limited': bool(full_limits),
+        'distance_limited': bool(limits),
         'distance_units': 'input obsm[spatial] units',
         'realised_size_mean': float(np.mean(realised)),
         'realised_size_min': int(np.min(realised)),
         'realised_size_max': int(np.max(realised)),
     }
-    for key, value in (('radius', radius), ('max_dist', max_dist)):
-        if value is not None:
-            neighbourhood_record[key] = (
-                {str(k): float(v) for k, v in value.items()} if isinstance(value, dict) else float(value)
-            )
-    if full_limits:
-        neighbourhood_record['min_neighbors'] = int(min_neighbors)
-        if max_neighbors is not None:
-            neighbourhood_record['max_neighbors'] = int(max_neighbors)
+    # Store only the observed samples, in the same form used at reload.
+    neighbourhood_record.update(_neighbourhood_limits(
+        radius, max_dist, max_neighbors, min_neighbors, 1.0, batch_order,
+    ))
     result.uns['mievformer_neighbourhood'] = neighbourhood_record
     result.obsm['e'] = np.asarray(raw_e, dtype=np.float32)
     if resolved_batch_correct:
         ordered_labels = result.obs[batch_key].astype(str).to_numpy()
         result.obsm['batch_one_hot'] = _batch_one_hot(ordered_labels, batch_order)
-    wl.add_wb_ez(result, model, cell_rep_key='nf_cellrep')
+    wl.add_wb_ez(result, model, cell_rep_key='nf_cellrep', e_key='e')
 
     result = result[original_obs_names].copy()
     if not result.obs_names.equals(original_obs_names):
@@ -433,6 +440,7 @@ def optimize(
             strategy='auto',
             feature_key=wl.MIEVFORMER_CA_KEY,
             cell_rep_key='nf_cellrep',
+            e_key='e',
             set_as_default=True,
             **ca_kwargs,
         )
@@ -516,32 +524,39 @@ def calculate_weights(
 
     metadata = adata.uns.get(wl.MIEVFORMER_DEFAULT_REPRESENTATION_KEY, {})
     raw_key = metadata.get('raw_embedding_key') if isinstance(metadata, dict) else None
-    has_raw = raw_key in adata.obsm if raw_key else 'e' in adata.obsm
-    if not has_raw:
+    if not raw_key:
+        raw_key = wl.MIEVFORMER_RAW_E_KEY if wl.MIEVFORMER_RAW_E_KEY in adata.obsm else 'e'
+    if raw_key not in adata.obsm:
         ordered, positions = _ordered_by_batch(adata, batch_key, order, labels)
-        # The model is trained on coordinates divided by the mean distance to the
-        # neighbor_num-th nearest cell (see ``optimize``), so the same scaling is
-        # applied before the raw embedding is recomputed. ``ordered`` is a private
-        # copy: the caller's obsm['spatial'] is not modified. Coordinates that are
-        # already scaled (an AnnData returned by optimize_nicheformer) have a
-        # scale of one and are left unchanged.
-        _scale_spatial_coordinates(ordered, batch_key=batch_key, order=order, neighbor_num=int(neighbor_num))
-        scale = float(ordered.uns['mievformer_spatial_scale']['scale'])
-        ds = wl.adata2ds(
-            ordered, neighbor_num=int(neighbor_num), batch_key=batch_key,
-            **_neighbourhood_limits(radius, max_dist, max_neighbors, min_neighbors, scale, order,
-                                    group_size=_minimum_group_size(ordered, batch_key)),
+        # Normalise a private copy. On a fitted AnnData the coordinates are
+        # already normalised, but the saved cutoffs are in training input units.
+        _scale_spatial_coordinates(
+            ordered, batch_key, order, int(neighbor_num),
+            distance_limited=radius is not None or max_dist is not None,
         )
+        scale = ordered.uns['mievformer_spatial_scale']['scale']
+        saved = adata.uns.get('mievformer_neighbourhood', {})
+        training = adata.uns.get('mievformer_spatial_scale', {})
+        if (saved.get('distance_limited') and np.isclose(scale, 1.0)
+                and training.get('neighbor_num') == int(neighbor_num)):
+            # Reuse the original scale only when the supplied cutoffs match
+            # the recorded ones. New cutoffs use the current coordinate units.
+            requested = _neighbourhood_limits(
+                radius, max_dist, max_neighbors, min_neighbors, 1.0, order,
+            )
+            if all(requested.get(key) == saved.get(key) for key in ('radius', 'max_dist')):
+                scale *= float(training['scale'])
+        limits = _neighbourhood_limits(
+            radius, max_dist, max_neighbors, min_neighbors, scale, order,
+        )
+        ds = wl.adata2ds(ordered, neighbor_num=int(neighbor_num), batch_key=batch_key, **limits)
         ordered_raw = utils.output_niche_rep(ds, model).numpy()
         raw = np.empty_like(ordered_raw)
         raw[positions] = ordered_raw
-        if 'e' in adata.obsm:
-            adata.obsm[wl.MIEVFORMER_RAW_E_KEY] = raw
-            if isinstance(metadata, dict):
-                metadata['raw_embedding_key'] = wl.MIEVFORMER_RAW_E_KEY
-        else:
-            adata.obsm['e'] = raw
+        adata.obsm[raw_key] = raw
     if resolved_batch_correct:
         adata.obsm['batch_one_hot'] = _batch_one_hot(labels, order)
-    wl.add_wb_ez(adata, model, cell_rep_key='nf_cellrep')
+    else:
+        adata.obsm.pop('batch_one_hot', None)
+    wl.add_wb_ez(adata, model, cell_rep_key='nf_cellrep', e_key=raw_key)
     return adata

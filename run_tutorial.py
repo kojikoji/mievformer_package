@@ -82,14 +82,9 @@ adata = mf.calculate_niche_cluster_membership(adata)
 print('Niche density ratio and cluster membership computed.')
 
 target_group = 'TypeA'
-print(f'Estimating density for: {target_group}')
-adata = mf.estimate_population_density(
-    adata,
-    group=target_group,
-    cluster_key='cell_type',
-    max_cell_num=30,
-)
-print(f"Density estimated. Added '{target_group}_density' to adata.obs.")
+mf.estimate_population_probability(adata, cluster_key='cell_type', method='exact')
+np.testing.assert_allclose(adata.obsm['population_probability'].sum(axis=1), 1.0)
+print(f"Estimated all populations, including '{target_group}_density'.")
 
 corrs = mf.analyze_density_correlation(
     adata,

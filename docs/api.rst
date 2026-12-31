@@ -51,11 +51,16 @@ sampling, niche prior weights, and normalization.
 Downstream Analysis
 -------------------
 
-``estimate_population_density`` estimates the conditional probability of a
-target population in each local tissue context and stores it in
-``obs['<group>_density']``. Here, "density" denotes a population probability,
-not a number of cells per unit area. Estimate it on the full tissue before
-subsetting cells for expression analysis.
+Use ``estimate_population_probability`` once to compare all populations
+under the same reference distribution. The exact and stratified methods
+give rows that sum to one. Both population functions pool all cells supplied,
+even when the model was trained with a sample column. For a separate
+reference per sample, see :doc:`tutorials/multi_batch`.
+
+The single-group function ``estimate_population_density`` retains its
+historical name and defaults to independent sampling for reproducibility.
+Its estimates need not sum to one. The suffix ``_density`` refers to a
+conditional population estimate, not a count per unit area.
 
 ``analyze_density_correlation`` relates those estimates to expression in the
 cells supplied to it. Restricting the input to a query population identifies
@@ -65,12 +70,16 @@ membership profiles and visualizes them.
 
 .. autofunction:: mievformer.estimate_population_density
 
-``estimate_population_probability`` computes the conditional population probability of all populations
-of a labelling at once. With ``method="exact"`` (default) every cell is used as reference, so values lie in
-[0, 1] and sum to one over populations; ``"stratified"`` samples each population and is also normalised;
-``"independent"`` is the legacy estimator used by ``estimate_population_density`` by default.
-
 .. autofunction:: mievformer.estimate_population_probability
+
+To look up a label containing a slash after saving and reloading an H5AD file,
+use the column mapping stored alongside the estimates.
+
+.. code-block:: python
+
+   info = adata.uns["population_probability"]
+   columns = dict(zip(info["populations"], info["population_columns"]))
+   values = adata.obsm["population_probability"][columns["B/T"]]
 
 .. autofunction:: mievformer.analyze_density_correlation
 

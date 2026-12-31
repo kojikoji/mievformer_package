@@ -97,3 +97,59 @@ def test_optimize_radius_requires_cap(dummy_adata, tmp_path):
     with pytest.raises(ValueError):
         api.optimize_nicheformer(dummy_adata, str(tmp_path / "m.pt"), ngpu=0, batch_size=10, max_epochs=1,
                                  neighbor_num=5, latent_dim=5, radius=0.1)
+
+
+@pytest.mark.parametrize("options", [{}, {"max_dist": 1.0}])
+@pytest.mark.parametrize("k", [1, 3, 8])
+def test_coincident_cells_always_mask_the_query(options, k):
+    # More cells share the same coordinates than fit in a short neighbourhood.
+    z = np.arange(8)[:, None]
+    pos = np.zeros((8, 2))
+    pos[-1, 0] = 2
+    ds = nf.NicheDataSet(z, pos, neighbor_num=k, **options)
+    for i, indices in enumerate(ds.neighbor_idx):
+        assert indices[0] == i
+        assert len(np.unique(indices)) == k
+        assert ds[i][0][0].item() == i
+        if ds.variable_length:
+            np.testing.assert_allclose(ds.neighbor_distances[i], np.linalg.norm(pos[indices] - pos[i], axis=1))
+
+
+@pytest.mark.parametrize("options", [
+    {"radius": {"large": 30., "small": 0.01}, "max_neighbors": 8},
+    {"max_dist": {"large": 30., "small": 0.01}},
+])
+def test_per_sample_candidate_counts_and_padding(options):
+    z = np.arange(1, 13)[:, None]
+    pos = np.column_stack([z, np.zeros(len(z))])
+    batch = np.repeat(["large", "small"], [10, 2])
+    ds = nf.MultiNicheDataSet(z, pos, batch, neighbor_num=8, min_neighbors=5, **options)
+    values, relative, one_hot, mask = _batch(ds, [0, 11])
+    assert values.shape == (2, 8, 1)
+    assert torch.equal(one_hot, torch.eye(2))
+    assert (~mask).sum(dim=1).tolist() == [8, 2]
+    assert values[1, :2, 0].tolist() == [12., 11.]
+    assert not values[mask].any() and not relative[mask].any()
+
+
+def test_minimum_clamped_only_for_small_splits():
+    _, pos = _data(n=2)
+    idx, lengths, _ = nf.distance_limited_neighbourhood(pos, neighbor_num=6, max_dist=1e-6, min_neighbors=5)
+    assert idx.shape == (2, 2)
+    np.testing.assert_array_equal(lengths, [2, 2])
+    with pytest.raises(ValueError, match="min_neighbors"):
+        nf.distance_limited_neighbourhood(pos, neighbor_num=5, max_dist=1e-6, min_neighbors=5)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_roundoff_at_normalized_radius(dtype):
+    xy = np.indices((20, 20)).reshape(2, -1).T + 100
+    scale = 2.2
+    normalized = (xy / scale).astype(dtype)
+    _, lengths, _ = nf.distance_limited_neighbourhood(normalized, radius=2 / scale, max_neighbors=200)
+    expected = (((xy[:, None] - xy[None, :]) ** 2).sum(axis=2) <= 4).sum(axis=1)
+    np.testing.assert_array_equal(lengths, expected)
+    # A genuinely smaller radius must still exclude points on the former boundary.
+    _, lengths, _ = nf.distance_limited_neighbourhood(normalized, radius=1.999 / scale, max_neighbors=200)
+    expected = (((xy[:, None] - xy[None, :]) ** 2).sum(axis=2) < 4).sum(axis=1)
+    np.testing.assert_array_equal(lengths, expected)
